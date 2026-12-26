@@ -92,6 +92,12 @@ export interface VisibilityUpdateResponse {
 
 export interface IndexStatus {
   meta: CatalogMeta | null
+  drive?: {
+    folderId: string | null
+    folderName: string | null
+    folderUrl: string | null
+    serviceEmail: string | null
+  }
   running: {
     phase: 'legacy' | 'scan' | 'text' | 'finalize'
     scanned: number

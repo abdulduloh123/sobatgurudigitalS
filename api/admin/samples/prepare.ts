@@ -91,20 +91,38 @@ async function updateVisibility(body: Record<string, unknown>) {
   }
 }
 
+async function getDriveInfo() {
+  const folderId = process.env.DRIVE_ROOT_FOLDER_ID?.trim() || null
+  const serviceEmail = process.env.FIREBASE_CLIENT_EMAIL?.trim() || null
+  let folderName: string | null = null
+  if (folderId) {
+    const info = await drive.files.get({ fileId: folderId, fields: 'name', supportsAllDrives: true }).catch(() => null)
+    folderName = info?.data.name ?? null
+  }
+  return {
+    folderId,
+    folderName,
+    folderUrl: folderId ? `https://drive.google.com/drive/folders/${folderId}` : null,
+    serviceEmail,
+  }
+}
+
 async function status() {
-  const [meta, state, failed, pending, catalog, visibility] = await Promise.all([
+  const [meta, state, failed, pending, catalog, visibility, driveInfo] = await Promise.all([
     indexMetaRef().get(),
     indexStateRef().get(),
     sampleFiles().where('textStatus', '==', 'error').select('name', 'path', 'textError').limit(50).get(),
     sampleFiles().where('needsText', '==', true).count().get(),
     loadCatalog(),
     loadVisibility(),
+    getDriveInfo(),
   ])
   const metaData = meta.data() as IndexMeta | undefined
   const stateData = state.data() as State | undefined
   const summary = filterFoldersForRole(catalog.map, visibility, true)
   return {
     meta: metaData ? { ...metaData, shards: undefined, visibleFileCount: summary.visibleFileCount, folderVisibility: summary.folderVisibility } : null,
+    drive: driveInfo,
     running: stateData?.version === 2 ? {
       phase: stateData.phase,
       scanned: stateData.scanned,

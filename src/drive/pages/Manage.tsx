@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { CircleCheck, Database, Eye, EyeOff, FileWarning, FolderOpen, LoaderCircle, Play, RefreshCw, RotateCcw, TriangleAlert } from 'lucide-react'
+import { CircleCheck, Copy, Database, ExternalLink, Eye, EyeOff, FileWarning, FolderOpen, LoaderCircle, Play, RefreshCw, RotateCcw, TriangleAlert } from 'lucide-react'
 import { getIndexStatus, indexAction, runIndex, setSampleVisibility, type RunStep } from '../lib/api'
 import { formatDate, timeAgo } from '../lib/format'
 import type { IndexStatus } from '../types'
@@ -92,7 +92,17 @@ export default function Manage() {
     }
   }
 
+  async function copyText(value: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(value)
+      setMessage({ tone: 'ok', text: `${label} disalin ke clipboard.` })
+    } catch {
+      setMessage({ tone: 'error', text: 'Browser tidak mengizinkan menyalin otomatis.' })
+    }
+  }
+
   const meta = status?.meta
+  const driveInfo = status?.drive
   const live: RunStep | null = step ?? (status?.running ? { done: false, ...status.running, pending: status.pending } : null)
   const readTotal = (live?.textDone ?? 0) + (live?.textFailed ?? 0)
   const toRead = readTotal + (live?.pending ?? 0)
@@ -114,6 +124,27 @@ export default function Manage() {
           </button>
         </div>
       </section>
+
+      {driveInfo && <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 text-sm shadow-sm">
+        <div className="min-w-0 space-y-1">
+          <p className="font-semibold text-slate-900">
+            Folder Google Drive terhubung:{' '}
+            <span className="text-blue-800">{driveInfo.folderName ?? (driveInfo.folderId ? `ID ${driveInfo.folderId}` : 'Belum diatur')}</span>
+          </p>
+          {driveInfo.serviceEmail && <p className="flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+            <span>Email akses server (untuk Share folder):</span>
+            <code className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">{driveInfo.serviceEmail}</code>
+            <button onClick={() => void copyText(driveInfo.serviceEmail!, 'Email akses server')}
+              className="inline-flex items-center gap-1 rounded border border-slate-200 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50">
+              <Copy size={11} /> Salin
+            </button>
+          </p>}
+        </div>
+        {driveInfo.folderUrl && <a href={driveInfo.folderUrl} target="_blank" rel="noreferrer"
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-900 hover:bg-blue-100">
+          <ExternalLink size={14} /> Buka Folder Google Drive
+        </a>}
+      </section>}
 
       {message && <div role="status" className={`flex items-start gap-2 rounded-xl border px-4 py-3 text-sm ${message.tone === 'error' ? 'border-red-200 bg-red-50 text-red-800' : 'border-emerald-200 bg-emerald-50 text-emerald-900'}`}>
         {message.tone === 'error' ? <TriangleAlert size={18} className="mt-0.5 shrink-0" /> : <CircleCheck size={18} className="mt-0.5 shrink-0" />}
