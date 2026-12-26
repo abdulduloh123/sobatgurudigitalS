@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { CircleCheck, Database, FileWarning, FolderOpen, LoaderCircle, Play, RefreshCw, RotateCcw, TriangleAlert } from 'lucide-react'
-import { getIndexStatus, indexAction, runIndex, type RunStep } from '../lib/api'
+import { CircleCheck, Database, Eye, EyeOff, FileWarning, FolderOpen, LoaderCircle, Play, RefreshCw, RotateCcw, TriangleAlert } from 'lucide-react'
+import { getIndexStatus, indexAction, runIndex, setSampleVisibility, type RunStep } from '../lib/api'
 import { formatDate, timeAgo } from '../lib/format'
 import type { IndexStatus } from '../types'
 
 const PHASES: Record<NonNullable<RunStep['phase']>, string> = {
   legacy: 'Membersihkan data persetujuan lama',
   scan: 'Memindai folder Google Drive',
-  text: 'Membaca isi dokumen',
+  text: 'Membaca isi dokumen Word',
   finalize: 'Membuang file yang sudah dihapus dan menyusun katalog',
 }
 const STALE_DAYS = 3
@@ -16,6 +16,7 @@ export default function Manage() {
   const [status, setStatus] = useState<IndexStatus | null>(null)
   const [step, setStep] = useState<RunStep | null>(null)
   const [running, setRunning] = useState(false)
+  const [savingFolder, setSavingFolder] = useState<string | null>(null)
   const [stale, setStale] = useState(false)
   const [message, setMessage] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null)
   const stopRef = useRef(false)
@@ -36,7 +37,7 @@ export default function Manage() {
     setRunning(true); setMessage(null); stopRef.current = false
     try {
       const finished = await runIndex(setStep, () => stopRef.current)
-      if (finished) setMessage({ tone: 'ok', text: 'Pencarian siap dipakai. Semua dokumen sudah dibaca.' })
+      if (finished) setMessage({ tone: 'ok', text: 'Katalog siap dipakai. Semua file sudah dipindai dan dokumen Word sudah dibaca.' })
     } catch (cause) {
       setMessage({ tone: 'error', text: `${cause instanceof Error ? cause.message : 'Proses berhenti.'} Tekan tombol lagi untuk melanjutkan dari titik terakhir.` })
     } finally {
@@ -50,9 +51,44 @@ export default function Manage() {
     try {
       const result = await indexAction(action)
       setStatus(result)
-      setMessage({ tone: 'ok', text: action === 'retry' ? `${result.retried ?? 0} file akan dibaca ulang. Tekan Perbarui pencarian.` : 'Proses diatur ulang. Tekan Siapkan pencarian untuk memulai.' })
+      setMessage({ tone: 'ok', text: action === 'retry' ? `${result.retried ?? 0} file akan dibaca ulang. Tekan Perbarui katalog.` : 'Proses diatur ulang. Tekan Siapkan katalog untuk memulai.' })
     } catch (cause) {
       setMessage({ tone: 'error', text: cause instanceof Error ? cause.message : 'Perintah gagal.' })
+    }
+  }
+
+  async function toggleFolderVisibility(path: string, show: boolean) {
+    setSavingFolder(path)
+    setMessage(null)
+    try {
+      const result = await setSampleVisibility({ target: 'folder', path, show })
+      setStatus((prev) => prev?.meta ? {
+        ...prev,
+        meta: { ...prev.meta, visibleFileCount: result.visibleFileCount, folderVisibility: result.folderVisibility },
+      } : prev)
+      setMessage({ tone: 'ok', text: show ? `Folder "${path}" sekarang ditampilkan ke staff.` : `Folder "${path}" disembunyikan dari staff.` })
+    } catch (cause) {
+      setMessage({ tone: 'error', text: cause instanceof Error ? cause.message : 'Gagal memperbarui akses staff.' })
+    } finally {
+      setSavingFolder(null)
+    }
+  }
+
+  async function hideAllForStaff() {
+    if (!confirm('Sembunyikan semua folder dan file dari staff? Anda bisa mengaktifkan lagi folder atau file tertentu kapan saja.')) return
+    setSavingFolder('__reset__')
+    setMessage(null)
+    try {
+      const result = await setSampleVisibility({ target: 'reset' })
+      setStatus((prev) => prev?.meta ? {
+        ...prev,
+        meta: { ...prev.meta, visibleFileCount: result.visibleFileCount, folderVisibility: result.folderVisibility },
+      } : prev)
+      setMessage({ tone: 'ok', text: 'Semua folder dan file kini tersembunyi dari staff.' })
+    } catch (cause) {
+      setMessage({ tone: 'error', text: cause instanceof Error ? cause.message : 'Gagal mereset akses staff.' })
+    } finally {
+      setSavingFolder(null)
     }
   }
 
@@ -68,13 +104,13 @@ export default function Manage() {
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-blue-200">Khusus admin</p>
-            <h1 className="mt-1 text-2xl font-bold md:text-3xl">Kelola pencarian</h1>
-            <p className="mt-1 max-w-xl text-sm text-blue-100">Sistem membaca semua dokumen Word di folder Drive agar CS bisa mencari isinya dan melihat cuplikan. Jalankan lagi setelah menambah atau mengubah banyak file.</p>
+            <h1 className="mt-1 text-2xl font-bold md:text-3xl">Kelola katalog & akses staff</h1>
+            <p className="mt-1 max-w-xl text-sm text-blue-100">Sistem memindai semua file di folder Google Drive (Word, PDF, Excel, PPT, gambar, ZIP, dll.) agar bisa dijelajahi dan diunduh langsung di web. Folder & file baru otomatis <b>tersembunyi dari staff</b> sampai Anda aktifkan.</p>
           </div>
           <button onClick={() => void start()} disabled={running}
             className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-white px-4 py-3 font-semibold text-blue-950 shadow hover:bg-blue-50 disabled:cursor-wait disabled:opacity-80">
             {running ? <LoaderCircle size={18} className="animate-spin" /> : meta ? <RefreshCw size={18} /> : <Play size={18} />}
-            {running ? 'Sedang berjalan…' : status?.running ? 'Lanjutkan proses' : meta ? 'Perbarui pencarian' : 'Siapkan pencarian'}
+            {running ? 'Sedang berjalan…' : status?.running ? 'Lanjutkan proses' : meta ? 'Perbarui katalog' : 'Siapkan katalog'}
           </button>
         </div>
       </section>
@@ -86,7 +122,7 @@ export default function Manage() {
 
       {stale && meta && !running && <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
         <TriangleAlert size={18} className="mt-0.5 shrink-0" />
-        Katalog terakhir diperbarui {timeAgo(meta.indexedAt)}. File baru tetap bisa dicari, tetapi perbarui pencarian agar filter folder dan cuplikan lebih cepat.
+        Katalog terakhir diperbarui {timeAgo(meta.indexedAt)}. Perbarui katalog setelah menambah atau mengubah folder di Google Drive.
       </div>}
 
       {live && <section className="space-y-3 rounded-2xl border border-blue-200 bg-blue-50/60 p-5">
@@ -100,17 +136,18 @@ export default function Manage() {
         </div>
         <div className="grid grid-cols-3 gap-3 text-center text-sm">
           <Stat label="File ditemukan" value={live.scanned ?? 0} />
-          <Stat label="Sudah dibaca" value={live.textDone ?? 0} />
+          <Stat label="Word dibaca" value={live.textDone ?? 0} />
           <Stat label="Gagal dibaca" value={live.textFailed ?? 0} />
         </div>
         <p className="text-xs text-blue-900/70">Biarkan halaman ini terbuka. Jika tertutup atau koneksi putus, tekan tombolnya lagi untuk melanjutkan dari titik terakhir.</p>
       </section>}
 
-      <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Card icon={<Database size={19} />} tone="text-blue-700 bg-blue-50" label="Dokumen di katalog" value={meta?.fileCount ?? 0} />
-        <Card icon={<CircleCheck size={19} />} tone="text-emerald-700 bg-emerald-50" label="Isi terbaca" value={meta?.readableCount ?? 0} />
+      <section className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+        <Card icon={<Database size={19} />} tone="text-blue-700 bg-blue-50" label="Total file di katalog" value={meta?.fileCount ?? 0} />
+        <Card icon={<Eye size={19} />} tone="text-emerald-700 bg-emerald-50" label="Tampil ke staff" value={meta?.visibleFileCount ?? 0} />
+        <Card icon={<CircleCheck size={19} />} tone="text-sky-700 bg-sky-50" label="Word terbaca" value={meta?.readableCount ?? 0} />
         <Card icon={<FileWarning size={19} />} tone="text-amber-700 bg-amber-50" label="Gagal dibaca" value={meta?.failedCount ?? 0} />
-        <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div className="col-span-2 rounded-xl border border-slate-200 bg-white p-4 shadow-sm lg:col-span-1">
           <div className="mb-3 inline-flex rounded-lg bg-slate-100 p-2 text-slate-600"><RefreshCw size={19} /></div>
           <div className="text-sm font-bold text-slate-900">{meta ? timeAgo(meta.indexedAt) : 'Belum pernah'}</div>
           <div className="mt-1 text-xs font-medium text-slate-500">{meta ? formatDate(meta.indexedAt) : 'Terakhir diperbarui'}</div>
@@ -118,21 +155,52 @@ export default function Manage() {
       </section>
 
       {meta && meta.folders.length > 0 && <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <h2 className="mb-3 flex items-center gap-2 font-semibold text-slate-900"><FolderOpen size={18} /> Isi per folder</h2>
-        <div className="grid gap-x-6 gap-y-1 sm:grid-cols-2">
-          {meta.folders.map((item) => <a key={item.path} href={`?folder=${encodeURIComponent(item.path)}#/cari`}
-            className={`flex justify-between rounded px-2 py-1 text-sm hover:bg-slate-50 ${item.path.includes('/') ? 'pl-6 text-slate-500' : 'font-medium text-slate-800'}`}>
-            <span className="truncate">{item.path.split('/').pop()}</span><span className="text-slate-400">{item.count.toLocaleString('id-ID')}</span>
-          </a>)}
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="flex items-center gap-2 font-semibold text-slate-900"><FolderOpen size={18} /> Akses folder untuk staff</h2>
+            <p className="mt-0.5 text-xs text-slate-500">Klik tombol Tampilkan/Sembunyikan per folder di sini, atau klik nama folder untuk mengatur hingga subfolder dalam & file satuan.</p>
+          </div>
+          <button onClick={() => void hideAllForStaff()} disabled={savingFolder !== null || (meta.visibleFileCount ?? 0) === 0}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50">
+            <EyeOff size={14} /> Sembunyikan semua
+          </button>
+        </div>
+        <div className="divide-y divide-slate-100">
+          {meta.folders.map((item) => {
+            const vis = meta.folderVisibility?.[item.path] ?? { total: item.count, visible: 0 }
+            const allShown = vis.total > 0 && vis.visible === vis.total
+            const partial = vis.visible > 0 && vis.visible < vis.total
+            const busy = savingFolder === item.path
+            return (
+              <div key={item.path} className={`flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm ${item.path.includes('/') ? 'pl-6' : ''}`}>
+                <a href={`?folder=${encodeURIComponent(item.path)}#/cari`} className="min-w-0 flex-1 truncate hover:text-blue-700 hover:underline">
+                  <span className={item.path.includes('/') ? 'text-slate-600' : 'font-semibold text-slate-900'}>{item.path.split('/').pop()}</span>
+                  <span className="ml-2 text-xs text-slate-400">
+                    {vis.visible.toLocaleString('id-ID')} / {vis.total.toLocaleString('id-ID')} tampil
+                  </span>
+                </a>
+                <div className="flex items-center gap-2">
+                  <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${allShown ? 'bg-emerald-100 text-emerald-800' : partial ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-500'}`}>
+                    {allShown ? 'Tampil semua' : partial ? 'Sebagian' : 'Tersembunyi'}
+                  </span>
+                  <button onClick={() => void toggleFolderVisibility(item.path, !allShown)} disabled={savingFolder !== null}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold transition disabled:opacity-50 ${allShown ? 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50' : 'bg-emerald-600 text-white hover:bg-emerald-700'}`}>
+                    {busy ? <LoaderCircle size={13} className="animate-spin" /> : allShown ? <EyeOff size={13} /> : <Eye size={13} />}
+                    {allShown ? 'Sembunyikan' : 'Tampilkan'}
+                  </button>
+                </div>
+              </div>
+            )
+          })}
         </div>
       </section>}
 
       {status && status.failed.length > 0 && <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="flex items-center gap-2 font-semibold text-slate-900"><FileWarning size={18} className="text-amber-600" /> File yang gagal dibaca</h2>
+          <h2 className="flex items-center gap-2 font-semibold text-slate-900"><FileWarning size={18} className="text-amber-600" /> Dokumen Word yang gagal dibaca</h2>
           <button onClick={() => void act('retry')} disabled={running} className="rounded-lg border border-slate-200 px-3 py-1.5 text-sm font-medium hover:bg-slate-50 disabled:opacity-50">Coba baca ulang</button>
         </div>
-        <p className="mb-3 text-sm text-slate-500">File ini tetap bisa ditemukan lewat pencarian Google Drive, tetapi tanpa cuplikan. Biasanya karena file rusak, dikunci kata sandi, atau terlalu besar.</p>
+        <p className="mb-3 text-sm text-slate-500">File ini tetap bisa dijelajahi dan diunduh, hanya tanpa cuplikan isi teks. Biasanya karena file rusak, dikunci kata sandi, atau lebih dari 40 MB.</p>
         <ul className="divide-y divide-slate-100 text-sm">
           {status.failed.map((item) => <li key={item.id} className="py-2">
             <p className="font-medium text-slate-800">{item.name}</p>

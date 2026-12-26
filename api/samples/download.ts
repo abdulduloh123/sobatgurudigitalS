@@ -2,7 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node'
 import type { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { QUOTA_MESSAGE, drive, firestore, isQuotaError, requireUser } from '../_lib/clients.js'
-import { WORD_MIME, resolveFileId } from '../_lib/samples.js'
+import { GOOGLE_EXPORT_MAP, isEntryVisible, loadVisibility, resolveFileId } from '../_lib/samples.js'
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Gunakan POST.' })
@@ -18,19 +18,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   let contentType: string
   let entryPath: string
   try {
-    const entry = await resolveFileId(id)
+    const [entry, visibility] = await Promise.all([resolveFileId(id), loadVisibility()])
     if (!entry) return res.status(404).json({ error: 'File tidak ditemukan di folder sampel.' })
+    if (user.role !== 'admin' && !isEntryVisible(entry, visibility)) {
+      return res.status(403).json({ error: 'File ini tidak ditampilkan untuk akun staff.' })
+    }
     entryPath = entry.path
     filename = entry.name
-    if (entry.mimeType === WORD_MIME.gdoc) {
-      const result = await drive.files.export({ fileId: entry.id, mimeType: WORD_MIME.docx }, { responseType: 'stream' })
+    if (entry.mimeType.startsWith('application/vnd.google-apps.')) {
+      const target = GOOGLE_EXPORT_MAP[entry.mimeType] ?? { mimeType: 'application/pdf', ext: '.pdf' }
+      const result = await drive.files.export({ fileId: entry.id, mimeType: target.mimeType }, { responseType: 'stream' })
       stream = result.data as unknown as Readable
-      filename = `${filename.replace(/\.docx?$/i, '')}.docx`
-      contentType = WORD_MIME.docx
+      const extPattern = new RegExp(`\\${target.ext}$`, 'i')
+      filename = extPattern.test(filename) ? filename : `${filename}${target.ext}`
+      contentType = target.mimeType
     } else {
       const result = await drive.files.get({ fileId: entry.id, alt: 'media', supportsAllDrives: true }, { responseType: 'stream' })
       stream = result.data as unknown as Readable
-      contentType = entry.mimeType
+      contentType = entry.mimeType || 'application/octet-stream'
     }
   } catch (error) {
     console.error('Sample download failed to start:', error)

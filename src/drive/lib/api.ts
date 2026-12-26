@@ -1,5 +1,7 @@
 import { sampleDriveAuth } from '../../lib/firebase'
-import type { CatalogMeta, DownloadLog, IndexStatus, Preview, SearchMiss, SearchResponse } from '../types'
+import type {
+  BrowseResponse, CatalogMeta, DownloadLog, IndexStatus, Preview, SearchMiss, SearchResponse, VisibilityUpdateResponse,
+} from '../types'
 
 async function authFetch(path: string, init: RequestInit = {}) {
   const token = await sampleDriveAuth.currentUser?.getIdToken()
@@ -39,6 +41,27 @@ export async function previewSample(id: string, q: string) {
 export async function getCatalogMeta() {
   const res = await authFetch('/api/samples/meta')
   return (await readJson<{ meta: CatalogMeta | null }>(res, 'Gagal membaca status katalog')).meta
+}
+
+export async function browseSamples(path: string, signal?: AbortSignal) {
+  const params = new URLSearchParams({ browse: '1' })
+  if (path) params.set('path', path)
+  const res = await authFetch(`/api/samples/meta?${params}`, { signal })
+  return readJson<BrowseResponse>(res, 'Gagal membuka isi folder')
+}
+
+export async function setSampleVisibility(payload: {
+  target: 'folder' | 'file' | 'reset'
+  path?: string
+  id?: string
+  show?: boolean
+  currentPath?: string
+}) {
+  const res = await authFetch('/api/admin/samples/prepare', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'visibility', ...payload }),
+  })
+  return readJson<VisibilityUpdateResponse>(res, 'Gagal memperbarui akses staff')
 }
 
 export async function downloadSample(file: { id: string; name: string }, guru: string, catatan: string, query: string) {

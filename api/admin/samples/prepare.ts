@@ -2,9 +2,10 @@ import type { VercelRequest, VercelResponse } from '@vercel/node'
 import { FieldPath, type DocumentData } from 'firebase-admin/firestore'
 import { QUOTA_MESSAGE, drive, firestore, isQuotaError, requireUser } from '../../_lib/clients.js'
 import {
-  FOLDER_MIME, SEARCHABLE_MIMES, catalogShardRef, describeError, extractText, indexMetaRef, indexStateRef,
-  forgetCatalog, loadCatalog, mapLimit, rootFolderId, sampleFiles, sampleTexts, textFields, type CatalogEntry, type FolderCount,
-  type IndexMeta,
+  FOLDER_MIME, applyFileVisibility, applyFolderVisibility, browseCatalogFolder, catalogShardRef, describeError,
+  extractText, filterFoldersForRole, forgetCatalog, indexMetaRef, indexStateRef, isSupportedDriveFile,
+  isTextExtractable, loadCatalog, loadVisibility, mapLimit, rootFolderId, sampleFiles, sampleTexts, saveVisibility,
+  textFields, type CatalogEntry, type FolderCount, type IndexMeta,
 } from '../../_lib/samples.js'
 
 type Phase = 'legacy' | 'scan' | 'text' | 'finalize'
@@ -37,7 +38,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   try {
     if (req.method === 'GET') return res.json(await status())
     if (req.method !== 'POST') return res.status(405).json({ error: 'Gunakan GET atau POST.' })
-    const action = typeof req.body?.action === 'string' ? req.body.action : 'run'
+    const body = typeof req.body === 'object' && req.body !== null ? req.body as Record<string, unknown> : {}
+    const action = typeof body.action === 'string' ? body.action : 'run'
     if (action === 'reset') {
       await indexStateRef().delete()
       return res.json(await status())
@@ -49,6 +51,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       await batch.commit()
       return res.json({ ...await status(), retried: failed.size })
     }
+    if (action === 'visibility') {
+      return res.json(await updateVisibility(body))
+    }
     return res.json(await run())
   } catch (error) {
     console.error('Sample index failed:', error)
@@ -56,17 +61,50 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 }
 
+async function updateVisibility(body: Record<string, unknown>) {
+  const target = typeof body.target === 'string' ? body.target : ''
+  const show = Boolean(body.show)
+  const currentPath = typeof body.currentPath === 'string' ? body.currentPath : ''
+  const [{ map }, current] = await Promise.all([loadCatalog(), loadVisibility()])
+  let next
+  if (target === 'reset') {
+    next = { shownFolders: [], hiddenFolders: [], shownFiles: [], hiddenFiles: [], updatedAt: new Date().toISOString() }
+  } else if (target === 'folder') {
+    const folderPath = typeof body.path === 'string' ? body.path : ''
+    next = applyFolderVisibility(current, folderPath, show, map)
+  } else if (target === 'file') {
+    const id = typeof body.id === 'string' ? body.id.trim() : ''
+    const entry = map.get(id)
+    if (!entry) throw new Error('File tidak ditemukan di katalog. Jalankan Perbarui pencarian terlebih dahulu.')
+    next = applyFileVisibility(current, entry.id, entry.path, show)
+  } else {
+    throw new Error('Target pengaturan akses tidak valid.')
+  }
+  const saved = await saveVisibility(next)
+  const summary = filterFoldersForRole(map, saved, true)
+  const browse = browseCatalogFolder(map, saved, currentPath, true)
+  return {
+    visibility: saved,
+    visibleFileCount: summary.visibleFileCount,
+    folderVisibility: summary.folderVisibility,
+    browse,
+  }
+}
+
 async function status() {
-  const [meta, state, failed, pending] = await Promise.all([
+  const [meta, state, failed, pending, catalog, visibility] = await Promise.all([
     indexMetaRef().get(),
     indexStateRef().get(),
     sampleFiles().where('textStatus', '==', 'error').select('name', 'path', 'textError').limit(50).get(),
     sampleFiles().where('needsText', '==', true).count().get(),
+    loadCatalog(),
+    loadVisibility(),
   ])
   const metaData = meta.data() as IndexMeta | undefined
   const stateData = state.data() as State | undefined
+  const summary = filterFoldersForRole(catalog.map, visibility, true)
   return {
-    meta: metaData ? { ...metaData, shards: undefined } : null,
+    meta: metaData ? { ...metaData, shards: undefined, visibleFileCount: summary.visibleFileCount, folderVisibility: summary.folderVisibility } : null,
     running: stateData?.version === 2 ? {
       phase: stateData.phase,
       scanned: stateData.scanned,
@@ -197,8 +235,8 @@ async function scan(state: State, timeLeft: () => number) {
       if (!file.id || !file.name) continue
       if (file.mimeType === FOLDER_MIME) {
         if (cursor.depth < 10) folders.push({ folderId: file.id, path: cursor.path ? `${cursor.path}/${file.name}` : file.name, depth: cursor.depth + 1 })
-      } else if (file.mimeType && SEARCHABLE_MIMES.includes(file.mimeType)) {
-        items.push({ id: file.id, name: file.name, mimeType: file.mimeType, path: cursor.path, modifiedTime: file.modifiedTime ?? '', size: file.size ? Number(file.size) : 0 })
+      } else if (isSupportedDriveFile(file.mimeType)) {
+        items.push({ id: file.id, name: file.name, mimeType: file.mimeType!, path: cursor.path, modifiedTime: file.modifiedTime ?? '', size: file.size ? Number(file.size) : 0 })
       }
     }
 
@@ -210,6 +248,13 @@ async function scan(state: State, timeLeft: () => number) {
     unknown.forEach((item, index) => {
       const data = stored[index].data()
       const meta = { name: item.name, mimeType: item.mimeType, path: item.path, modifiedTime: item.modifiedTime, size: item.size ?? 0 }
+      const extractable = isTextExtractable(item.mimeType)
+      if (!extractable) {
+        if (!sameFile(data as CatalogEntry | undefined, item) || data?.needsText === true || data?.textStatus !== 'nontext') {
+          batch.set(sampleFiles().doc(item.id), { ...meta, needsText: false, textStatus: 'nontext', textModified: item.modifiedTime }, { merge: true })
+        }
+        return
+      }
       const textStale = !data || data.textModified !== item.modifiedTime
       if (textStale && data?.needsText !== true) {
         batch.set(sampleFiles().doc(item.id), { ...meta, needsText: true, textStatus: data?.textStatus ?? 'pending' }, { merge: true })
@@ -224,7 +269,7 @@ async function scan(state: State, timeLeft: () => number) {
     state.stack = stack
     state.seen.push(...items.map((item) => item.id))
     state.scanned += items.length
-    if (state.seen.length > MAX_FILES) throw new Error(`Folder sampel berisi lebih dari ${MAX_FILES.toLocaleString('id-ID')} dokumen Word. Hubungi pengembang untuk menaikkan batas ini.`)
+    if (state.seen.length > MAX_FILES) throw new Error(`Folder sampel berisi lebih dari ${MAX_FILES.toLocaleString('id-ID')} file. Hubungi pengembang untuk menaikkan batas ini.`)
     if (!stack.length) state.phase = 'text'
     batch.set(indexStateRef(), state)
     await batch.commit()

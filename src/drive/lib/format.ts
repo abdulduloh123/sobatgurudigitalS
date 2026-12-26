@@ -17,6 +17,18 @@ export function formatDate(iso: string | null | undefined) {
   return new Date(iso).toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' })
 }
 
+export function formatBytes(bytes: number | null | undefined) {
+  if (!bytes || bytes <= 0) return ''
+  const units = ['B', 'KB', 'MB', 'GB']
+  let value = bytes
+  let idx = 0
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024
+    idx++
+  }
+  return `${value >= 10 || idx === 0 ? Math.round(value) : value.toFixed(1)} ${units[idx]}`
+}
+
 export const TIERS: Record<MatchTier, { label: string; className: string }> = {
   frasa: { label: 'Frasa persis', className: 'bg-emerald-100 text-emerald-800' },
   semua: { label: 'Semua kata ada', className: 'bg-blue-100 text-blue-800' },

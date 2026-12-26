@@ -52,7 +52,7 @@ export default function App() {
   const isAdmin = role === 'admin'
   const page = pageFor(hash, isAdmin)
   const tabs: [Page, string, typeof SearchIcon][] = isAdmin
-    ? [['cari', 'Cari dokumen', SearchIcon], ['kelola', 'Kelola pencarian', Database], ['log', 'Log unduhan', ScrollText]]
+    ? [['cari', 'Folder & Cari', SearchIcon], ['kelola', 'Kelola & Akses', Database], ['log', 'Log unduhan', ScrollText]]
     : []
 
   return (
@@ -69,7 +69,7 @@ export default function App() {
               <Icon size={15} /> <span className="hidden md:inline">{label}</span>
             </a>)}
           </div>
-          <span className="ml-auto hidden truncate text-slate-500 sm:inline">{name}{isAdmin ? ' · Admin' : ' · CS'}</span>
+          <span className="ml-auto hidden truncate text-slate-500 sm:inline">{name}{isAdmin ? ' · Admin' : ' · Staff'}</span>
           <button onClick={logout} className="ml-auto inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-slate-600 hover:bg-slate-100 sm:ml-0">
             <LogOut size={16} /> <span className="hidden sm:inline">Keluar</span>
           </button>

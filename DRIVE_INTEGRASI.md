@@ -1,9 +1,10 @@
 # Panduan mudah: Samples dari Google Drive
 
-**Samples** membantu CS mencari **isi** dokumen Word di folder Google Drive. CS mengetik materi (misalnya *manusia dan kehidupan*), lalu muncul dokumen yang memuat kata itu beserta cuplikan kalimatnya. Tidak ada proses persetujuan: semua dokumen Word di folder sampel langsung bisa dicari.
+**Samples** memungkinkan Admin dan Staff menjelajahi **folder & semua jenis file** di Google Drive secara **in-house di website** (cari, pratinjau, dan unduh langsung tanpa membuka Google Drive).
 
-- Jenis file yang dibaca: **DOCX**, **DOC** (Word lama), dan **Google Docs**. Google Docs diunduh sebagai DOCX.
-- Admin dan CS memakai **login dashboard yang sama**. Setelah login dashboard, klik **Samples** di menu; tidak perlu login lagi.
+- Jenis file yang didukung: **semua file** (Word DOCX/DOC, PDF, Excel, PowerPoint, Google Docs/Sheets/Slides, gambar, ZIP, dll.). Dokumen Word & Google Docs otomatis dibaca isinya untuk pratinjau cuplikan teks.
+- **Akses Staff (default tersembunyi):** semua folder dan file baru otomatis **tersembunyi dari role Staff (`cs`)** sampai Admin mengaktifkannya. Admin bisa mengatur tampil/sembunyi **per folder, per subfolder, maupun per file satuan** di tab **Folder & Cari** atau **Kelola & Akses**.
+- Admin dan Staff memakai **login dashboard yang sama**. Setelah login dashboard, klik **Samples** di menu; tidak perlu login lagi.
 
 > Jangan pernah menempelkan private key ke chat, variabel yang diawali `VITE_`, atau GitHub.
 

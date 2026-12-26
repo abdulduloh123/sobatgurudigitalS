@@ -10,12 +10,29 @@ export const WORD_MIME = {
 } as const
 export const SEARCHABLE_MIMES: string[] = Object.values(WORD_MIME)
 export const FOLDER_MIME = 'application/vnd.google-apps.folder'
+export const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut'
+
+export const GOOGLE_EXPORT_MAP: Record<string, { mimeType: string; ext: string }> = {
+  'application/vnd.google-apps.document': { mimeType: WORD_MIME.docx, ext: '.docx' },
+  'application/vnd.google-apps.spreadsheet': { mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', ext: '.xlsx' },
+  'application/vnd.google-apps.presentation': { mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', ext: '.pptx' },
+  'application/vnd.google-apps.drawing': { mimeType: 'application/pdf', ext: '.pdf' },
+}
+
+export function isTextExtractable(mimeType?: string | null) {
+  return Boolean(mimeType && SEARCHABLE_MIMES.includes(mimeType))
+}
+
+export function isSupportedDriveFile(mimeType?: string | null) {
+  return Boolean(mimeType && mimeType !== FOLDER_MIME && mimeType !== SHORTCUT_MIME)
+}
 
 export const sampleFiles = () => firestore.collection('sampleFiles')
 export const sampleTexts = () => firestore.collection('sampleTexts')
 export const searchMisses = () => firestore.collection('sampleSearchMisses')
 export const indexMetaRef = () => firestore.doc('sampleIndex/meta')
 export const indexStateRef = () => firestore.doc('sampleIndex/state')
+export const visibilityRef = () => firestore.doc('sampleIndex/visibility')
 export const catalogShardRef = (n: number) => firestore.doc(`sampleIndex/catalog-${n}`)
 
 export type CatalogEntry = { id: string; name: string; mimeType: string; path: string; modifiedTime: string; size?: number }
@@ -27,6 +44,13 @@ export type IndexMeta = {
   folders: FolderCount[]
   indexedAt: string
   shards: number
+}
+export type VisibilityConfig = {
+  shownFolders: string[]
+  hiddenFolders: string[]
+  shownFiles: string[]
+  hiddenFiles: string[]
+  updatedAt: string
 }
 
 export function rootFolderId() {
@@ -87,12 +111,12 @@ function folderPath(folderId: string, root: string, depth = 0): Promise<string |
 
 type DriveFile = { id?: string | null; name?: string | null; mimeType?: string | null; modifiedTime?: string | null; parents?: string[] | null; size?: string | null; trashed?: boolean | null }
 
-/** Returns the catalog entry for a Drive file only when it is a Word document inside the samples folder. */
+/** Returns the catalog entry for a Drive file when it is a supported file inside the samples folder. */
 export async function resolveDriveFile(file: DriveFile, catalog: Map<string, CatalogEntry>): Promise<CatalogEntry | null> {
   if (!file.id) return null
   const known = catalog.get(file.id)
   if (known) return file.modifiedTime ? { ...known, modifiedTime: file.modifiedTime } : known
-  if (!file.name || !file.mimeType || !SEARCHABLE_MIMES.includes(file.mimeType) || file.trashed) return null
+  if (!file.name || !isSupportedDriveFile(file.mimeType) || file.trashed) return null
   const parent = file.parents?.[0]
   if (!parent) return null
   const path = await folderPath(parent, rootFolderId())
@@ -100,7 +124,7 @@ export async function resolveDriveFile(file: DriveFile, catalog: Map<string, Cat
   return {
     id: file.id,
     name: file.name,
-    mimeType: file.mimeType,
+    mimeType: file.mimeType!,
     path,
     modifiedTime: file.modifiedTime ?? '',
     size: file.size ? Number(file.size) : undefined,
@@ -195,11 +219,12 @@ export async function saveText(entry: CatalogEntry, text: string, error?: string
  */
 export async function getTexts(entries: CatalogEntry[], concurrency = 4) {
   const result = new Map<string, string>()
-  if (!entries.length) return result
-  const snapshots = await firestore.getAll(...entries.map((entry) => sampleFiles().doc(entry.id)))
+  const extractable = entries.filter((entry) => isTextExtractable(entry.mimeType))
+  if (!extractable.length) return result
+  const snapshots = await firestore.getAll(...extractable.map((entry) => sampleFiles().doc(entry.id)))
   const legacy: CatalogEntry[] = []
   const stale: CatalogEntry[] = []
-  entries.forEach((entry, index) => {
+  extractable.forEach((entry, index) => {
     const data = snapshots[index].data()
     const fresh = data && data.textModified === entry.modifiedTime
     if (fresh && data.textIn === 'file') result.set(entry.id, data.text ?? '')
@@ -307,7 +332,7 @@ export function parseQuery(input: string): ParsedQuery {
 }
 
 const driveQuote = (value: string) => value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
-const mimeClause = `(${SEARCHABLE_MIMES.map((mime) => `mimeType = '${mime}'`).join(' or ')}) and trashed = false`
+const mimeClause = `mimeType != '${FOLDER_MIME}' and mimeType != '${SHORTCUT_MIME}' and trashed = false`
 
 export function driveClauses(query: ParsedQuery) {
   const contains = (form: string) => `fullText contains '${driveQuote(form.includes(' ') ? `"${form}"` : form)}'`
@@ -535,3 +560,270 @@ export function analyzeText(text: string, entry: Pick<CatalogEntry, 'name' | 'pa
 
   return { tier, occurrences: hits.length, passages, score }
 }
+
+// ---------- Staff visibility & folder browsing ----------
+
+const EMPTY_VISIBILITY: VisibilityConfig = {
+  shownFolders: [],
+  hiddenFolders: [],
+  shownFiles: [],
+  hiddenFiles: [],
+  updatedAt: '',
+}
+
+let visibilityCache: { config: VisibilityConfig; checkedAt: number } | null = null
+
+export function forgetVisibility() {
+  visibilityCache = null
+}
+
+function cleanStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.filter((item): item is string => typeof item === 'string'))]
+}
+
+export function normalizeFolderPath(value: string) {
+  return value.trim().replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/')
+}
+
+export function parentFolderPath(path: string) {
+  const clean = normalizeFolderPath(path)
+  if (!clean) return null
+  const idx = clean.lastIndexOf('/')
+  return idx === -1 ? '' : clean.slice(0, idx)
+}
+
+export function isPathWithin(path: string, base: string) {
+  const cleanPath = normalizeFolderPath(path)
+  const cleanBase = normalizeFolderPath(base)
+  if (!cleanBase) return true
+  return cleanPath === cleanBase || cleanPath.startsWith(`${cleanBase}/`)
+}
+
+export async function loadVisibility(): Promise<VisibilityConfig> {
+  const now = Date.now()
+  if (visibilityCache && now - visibilityCache.checkedAt < 15_000) return visibilityCache.config
+  const snapshot = await visibilityRef().get()
+  const data = snapshot.exists ? snapshot.data() : undefined
+  const config: VisibilityConfig = data ? {
+    shownFolders: cleanStringArray(data.shownFolders).map(normalizeFolderPath),
+    hiddenFolders: cleanStringArray(data.hiddenFolders).map(normalizeFolderPath),
+    shownFiles: cleanStringArray(data.shownFiles),
+    hiddenFiles: cleanStringArray(data.hiddenFiles),
+    updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : '',
+  } : { ...EMPTY_VISIBILITY }
+  visibilityCache = { config, checkedAt: now }
+  return config
+}
+
+export async function saveVisibility(config: VisibilityConfig): Promise<VisibilityConfig> {
+  const next: VisibilityConfig = {
+    shownFolders: [...new Set(config.shownFolders.map(normalizeFolderPath))].sort(),
+    hiddenFolders: [...new Set(config.hiddenFolders.map(normalizeFolderPath))].sort(),
+    shownFiles: [...new Set(config.shownFiles)].sort(),
+    hiddenFiles: [...new Set(config.hiddenFiles)].sort(),
+    updatedAt: new Date().toISOString(),
+  }
+  await visibilityRef().set(next)
+  visibilityCache = { config: next, checkedAt: Date.now() }
+  return next
+}
+
+/**
+ * Evaluates whether a folder is visible to staff by walking from most-specific path up to root ('').
+ * Default is hidden (false) unless an ancestor or the folder itself is explicitly shown.
+ */
+export function isFolderRuleVisible(folderPath: string, vis: VisibilityConfig): boolean {
+  const shown = new Set(vis.shownFolders)
+  const hidden = new Set(vis.hiddenFolders)
+  const parts = normalizeFolderPath(folderPath).split('/').filter(Boolean)
+  for (let depth = parts.length; depth >= 1; depth--) {
+    const prefix = parts.slice(0, depth).join('/')
+    if (hidden.has(prefix)) return false
+    if (shown.has(prefix)) return true
+  }
+  if (hidden.has('')) return false
+  if (shown.has('')) return true
+  return false
+}
+
+/** Evaluates whether a specific file is visible to staff. Default is hidden unless explicitly or via folder shown. */
+export function isEntryVisible(entry: Pick<CatalogEntry, 'id' | 'path'>, vis: VisibilityConfig): boolean {
+  if (vis.hiddenFiles.includes(entry.id)) return false
+  if (vis.shownFiles.includes(entry.id)) return true
+  return isFolderRuleVisible(entry.path, vis)
+}
+
+/** Updates folder visibility cleanly, clearing conflicting overrides inside the target folder. */
+export function applyFolderVisibility(
+  vis: VisibilityConfig,
+  rawPath: string,
+  show: boolean,
+  catalog: Map<string, CatalogEntry>,
+): VisibilityConfig {
+  const target = normalizeFolderPath(rawPath)
+  const shownFolders = vis.shownFolders.filter((item) => !isPathWithin(item, target))
+  const hiddenFolders = vis.hiddenFolders.filter((item) => !isPathWithin(item, target))
+
+  const affectedFileIds = new Set<string>()
+  for (const entry of catalog.values()) {
+    if (isPathWithin(entry.path, target)) affectedFileIds.add(entry.id)
+  }
+  const shownFiles = vis.shownFiles.filter((id) => !affectedFileIds.has(id))
+  const hiddenFiles = vis.hiddenFiles.filter((id) => !affectedFileIds.has(id))
+
+  const intermediate: VisibilityConfig = { shownFolders, hiddenFolders, shownFiles, hiddenFiles, updatedAt: vis.updatedAt }
+  const parent = parentFolderPath(target)
+  const parentVisible = parent === null ? false : isFolderRuleVisible(parent, intermediate)
+
+  if (show && !parentVisible) shownFolders.push(target)
+  else if (!show && parentVisible) hiddenFolders.push(target)
+
+  return { shownFolders, hiddenFolders, shownFiles, hiddenFiles, updatedAt: new Date().toISOString() }
+}
+
+/** Updates individual file visibility cleanly against its parent folder's effective rule. */
+export function applyFileVisibility(
+  vis: VisibilityConfig,
+  fileId: string,
+  filePath: string,
+  show: boolean,
+): VisibilityConfig {
+  const shownFiles = vis.shownFiles.filter((id) => id !== fileId)
+  const hiddenFiles = vis.hiddenFiles.filter((id) => id !== fileId)
+  const folderVisible = isFolderRuleVisible(filePath, vis)
+  if (show && !folderVisible) shownFiles.push(fileId)
+  else if (!show && folderVisible) hiddenFiles.push(fileId)
+  return {
+    shownFolders: [...vis.shownFolders],
+    hiddenFolders: [...vis.hiddenFolders],
+    shownFiles,
+    hiddenFiles,
+    updatedAt: new Date().toISOString(),
+  }
+}
+
+export type BrowseFolderItem = {
+  path: string
+  name: string
+  count: number
+  visibleCount: number
+  state: 'all' | 'partial' | 'none'
+}
+
+export type BrowseFileItem = {
+  id: string
+  name: string
+  mimeType: string
+  path: string
+  modifiedTime: string
+  size: number
+  extractable: boolean
+  visible: boolean
+}
+
+export function browseCatalogFolder(
+  catalog: Map<string, CatalogEntry>,
+  vis: VisibilityConfig,
+  rawPath: string,
+  isAdmin: boolean,
+) {
+  const current = normalizeFolderPath(rawPath)
+  const folderStats = new Map<string, { total: number; visible: number }>()
+  const files: BrowseFileItem[] = []
+  let totalVisibleFiles = 0
+  let totalFiles = 0
+
+  for (const entry of catalog.values()) {
+    totalFiles++
+    const visible = isEntryVisible(entry, vis)
+    if (visible) totalVisibleFiles++
+
+    const entryPath = normalizeFolderPath(entry.path)
+    if (entryPath === current) {
+      if (isAdmin || visible) {
+        files.push({
+          id: entry.id,
+          name: entry.name,
+          mimeType: entry.mimeType,
+          path: entryPath,
+          modifiedTime: entry.modifiedTime,
+          size: entry.size ?? 0,
+          extractable: isTextExtractable(entry.mimeType),
+          visible,
+        })
+      }
+      continue
+    }
+
+    const prefix = current ? `${current}/` : ''
+    if (prefix && !entryPath.startsWith(prefix)) continue
+    const rest = prefix ? entryPath.slice(prefix.length) : entryPath
+    if (!rest) continue
+    const childName = rest.split('/')[0]
+    const childPath = current ? `${current}/${childName}` : childName
+    const stat = folderStats.get(childPath) ?? { total: 0, visible: 0 }
+    stat.total++
+    if (visible) stat.visible++
+    folderStats.set(childPath, stat)
+  }
+
+  const folders: BrowseFolderItem[] = []
+  for (const [path, stat] of folderStats) {
+    if (!isAdmin && stat.visible === 0) continue
+    const state: BrowseFolderItem['state'] = stat.visible === 0 ? 'none' : stat.visible === stat.total ? 'all' : 'partial'
+    folders.push({
+      path,
+      name: path.split('/').pop() ?? path,
+      count: isAdmin ? stat.total : stat.visible,
+      visibleCount: stat.visible,
+      state,
+    })
+  }
+
+  folders.sort((a, b) => a.name.localeCompare(b.name, 'id', { numeric: true }))
+  files.sort((a, b) => a.name.localeCompare(b.name, 'id', { numeric: true }))
+
+  const parts = current ? current.split('/') : []
+  const breadcrumbs = parts.map((name, idx) => ({ name, path: parts.slice(0, idx + 1).join('/') }))
+
+  return {
+    path: current,
+    breadcrumbs,
+    folders,
+    files,
+    totalFiles: isAdmin ? totalFiles : totalVisibleFiles,
+    visibleFiles: totalVisibleFiles,
+  }
+}
+
+export function filterFoldersForRole(
+  catalog: Map<string, CatalogEntry>,
+  vis: VisibilityConfig,
+  isAdmin: boolean,
+): { folders: FolderCount[]; visibleFileCount: number; folderVisibility: Record<string, { total: number; visible: number }> } {
+  const counts = new Map<string, { total: number; visible: number }>()
+  let visibleFileCount = 0
+  for (const entry of catalog.values()) {
+    const visible = isEntryVisible(entry, vis)
+    if (visible) visibleFileCount++
+    const parts = normalizeFolderPath(entry.path).split('/').filter(Boolean)
+    for (let depth = 1; depth <= Math.min(2, parts.length); depth++) {
+      const key = parts.slice(0, depth).join('/')
+      const stat = counts.get(key) ?? { total: 0, visible: 0 }
+      stat.total++
+      if (visible) stat.visible++
+      counts.set(key, stat)
+    }
+  }
+  const folders: FolderCount[] = []
+  const folderVisibility: Record<string, { total: number; visible: number }> = {}
+  for (const [path, stat] of counts) {
+    if (!isAdmin && stat.visible === 0) continue
+    folders.push({ path, count: isAdmin ? stat.total : stat.visible })
+    if (isAdmin) folderVisibility[path] = stat
+  }
+  folders.sort((a, b) => a.path.localeCompare(b.path, 'id', { numeric: true }))
+  return { folders, visibleFileCount, folderVisibility }
+}
+
