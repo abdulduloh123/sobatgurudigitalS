@@ -8,13 +8,22 @@ export type LedgerEntry = { date: string; label: string; amount: number; balance
 /** Sales an admin enters for the business itself carry noCommission: no 10% and no daily bonus. */
 export const earnsCommission = (sale: { noCommission?: boolean }) => !sale.noCommission;
 
+const safeNum = (value: unknown) => {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+};
+
 function dayBonus(total: number) {
     return total >= 1000000 ? 50000 * Math.floor(total / 1000000) : 0;
 }
 
 function commissionByDay(sales: Sale[]) {
     const days = new Map<string, number>();
-    for (const sale of sales) days.set(sale.date, (days.get(sale.date) ?? 0) + sale.amount);
+    for (const sale of sales) {
+        const amt = safeNum(sale.amount);
+        if (amt <= 0) continue;
+        days.set(sale.date, (days.get(sale.date) ?? 0) + amt);
+    }
     return [...days].map(([date, total]) => ({ date, amount: total * 0.1 + dayBonus(total) }));
 }
 
@@ -28,7 +37,7 @@ export function staffLedger(staffName: string, allSales: Sale[], allPayouts: Pay
 
     const items = [
         ...days.map((day) => ({ date: day.date, label: 'Komisi dan bonus', amount: day.amount })),
-        ...payouts.map((payout) => ({ date: payout.payoutDate ?? '', label: payout.note ? `Pencairan: ${payout.note}` : 'Pencairan', amount: -payout.amount })),
+        ...payouts.map((payout) => ({ date: payout.payoutDate ?? '', label: payout.note ? `Pencairan: ${payout.note}` : 'Pencairan', amount: -safeNum(payout.amount) })),
     ].sort((a, b) => a.date.localeCompare(b.date) || b.amount - a.amount);
 
     let balance = opening;
@@ -39,7 +48,7 @@ export function staffLedger(staffName: string, allSales: Sale[], allPayouts: Pay
     return {
         opening,
         earned: days.reduce((total, day) => total + day.amount, 0),
-        paid: payouts.reduce((total, payout) => total + payout.amount, 0),
+        paid: payouts.reduce((total, payout) => total + safeNum(payout.amount), 0),
         balance,
         entries: entries.reverse(),
     };
