@@ -1,12 +1,47 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Auth } from "firebase/auth";
-import { LoaderCircle, RefreshCw, TriangleAlert } from "lucide-react";
+import { CheckCircle2, Image as ImageIcon, LoaderCircle, Pause, Play, RefreshCw, Settings2, ShieldAlert, TriangleAlert, Wallet } from "lucide-react";
 import { buildReport, profit, roas, type AdDay, type Lead, type Row, type Sale } from "./adsReport";
 
-type Status = {
-  connected: boolean; pageName?: string | null; pageError?: string | null; expiresAt?: string | null;
-  lastSyncAt?: string | null; lastError?: string | null; needsReconnect?: boolean;
+type MetaSettings = {
+  adAccountIds: string[];
+  pageId: string | null;
+  pixelId: string | null;
+  capiEnabled: boolean;
+  adCostStart: string;
+  maxCostPerChat: number;
+  maxSpendNoClosing: number;
 };
+
+type Status = {
+  connected: boolean;
+  pageName?: string | null;
+  pageError?: string | null;
+  expiresAt?: string | null;
+  lastSyncAt?: string | null;
+  lastError?: string | null;
+  needsReconnect?: boolean;
+  lastCapiAt?: string | null;
+  lastCapiError?: string | null;
+  capiSentCount?: number;
+  settings?: MetaSettings;
+};
+
+type AdAccountAsset = {
+  id: string;
+  accountId: string;
+  name: string;
+  businessName: string | null;
+  currency: string;
+  accountStatus: number;
+  balance: number;
+  amountSpent: number;
+  spendCap: number;
+};
+
+type PageAsset = { id: string; name: string };
+type LiveCampaign = { id: string; name: string; status: string; effectiveStatus: string; objective: string; dailyBudget: number; lifetimeBudget: number };
+type AdCreativeRow = { adId: string; adName: string; adsetName: string; campaignName: string; thumbnailUrl: string | null; spend: number; impressions: number; clicks: number; chats: number; ctr: number };
 
 const rupiah = (value: number) => `Rp ${Math.round(value).toLocaleString("id-ID")}`;
 const dayString = (date: Date) => date.toLocaleDateString("en-CA");
@@ -15,23 +50,65 @@ const monthStart = () => { const now = new Date(); return dayString(new Date(now
 const moneyOr = (value: number | null) => (value === null ? "-" : rupiah(value));
 const perUnit = (spend: number, count: number) => (spend && count ? spend / count : null);
 
+function accountStatusLabel(code: number) {
+  if (code === 1) return { text: "Aktif", cls: "bg-emerald-50 text-emerald-700" };
+  if (code === 2) return { text: "Nonaktif / Dibatasi", cls: "bg-rose-50 text-rose-700" };
+  if (code === 3) return { text: "Tagihan Tertunggak", cls: "bg-amber-50 text-amber-800" };
+  return { text: `Status #${code}`, cls: "bg-gray-100 text-gray-600" };
+}
+
 export default function AdsPerformance({ auth, sales, leads }: { auth: Auth; sales: Sale[]; leads: Lead[] }) {
+  const [tab, setTab] = useState<"overview" | "creatives" | "settings">("overview");
   const [status, setStatus] = useState<Status | null>(null);
   const [days, setDays] = useState<AdDay[]>([]);
   const [from, setFrom] = useState(monthStart());
   const [to, setTo] = useState(daysAgo(0));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [syncCount, setSyncCount] = useState(0);
   const synced = useRef(false);
 
+  // Live billing & campaign control state
+  const [billing, setBilling] = useState<AdAccountAsset | null>(null);
+  const [liveCampaigns, setLiveCampaigns] = useState<LiveCampaign[]>([]);
+  const [togglingId, setTogglingId] = useState("");
+
+  // Creatives state
+  const [creatives, setCreatives] = useState<AdCreativeRow[]>([]);
+  const [loadingCreatives, setLoadingCreatives] = useState(false);
+
+  // Settings & Assets state
+  const [assets, setAssets] = useState<{ adAccounts: AdAccountAsset[]; pages: PageAsset[] }>({ adAccounts: [], pages: [] });
+  const [loadingAssets, setLoadingAssets] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [draftSettings, setDraftSettings] = useState<MetaSettings>({
+    adAccountIds: [],
+    pageId: null,
+    pixelId: null,
+    capiEnabled: false,
+    adCostStart: "2026-11-01",
+    maxCostPerChat: 20_000,
+    maxSpendNoClosing: 150_000,
+  });
+
   const call = useCallback(async (path: string, init: RequestInit = {}) => {
     const token = await auth.currentUser?.getIdToken();
-    const response = await fetch(`/api/meta/${path}`, { ...init, headers: { Authorization: `Bearer ${token ?? ""}` } });
+    const response = await fetch(`/api/meta/${path}`, { ...init, headers: { "Content-Type": "application/json", Authorization: `Bearer ${token ?? ""}` } });
     const json = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(json.error || `Gagal menghubungi server (HTTP ${response.status}).`);
     return json;
   }, [auth]);
+
+  const loadLiveControls = useCallback(async () => {
+    try {
+      const live = await call("campaigns-live");
+      setBilling(live.billing ?? null);
+      setLiveCampaigns(Array.isArray(live.campaigns) ? live.campaigns : []);
+    } catch {
+      // Optional; main insights still display
+    }
+  }, [call]);
 
   const refresh = useCallback(async (force = false) => {
     setBusy(true);
@@ -39,20 +116,25 @@ export default function AdsPerformance({ auth, sales, leads }: { auth: Auth; sal
     try {
       let next: Status = await call("status");
       setStatus(next);
+      if (next.settings) setDraftSettings(next.settings);
       if (next.connected) {
-        // The server skips Meta when its copy is recent, so opening this page stays cheap.
         await call(`sync${force ? "?force=1" : ""}`, { method: "POST" });
         next = await call("status");
         setStatus(next);
+        if (next.settings) setDraftSettings(next.settings);
         setSyncCount((count) => count + 1);
+        void loadLiveControls();
       }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Gagal memuat data iklan.");
-      void call("status").then(setStatus).catch(() => undefined);
+      void call("status").then((s) => {
+        setStatus(s);
+        if (s?.settings) setDraftSettings(s.settings);
+      }).catch(() => undefined);
     } finally {
       setBusy(false);
     }
-  }, [call]);
+  }, [call, loadLiveControls]);
 
   useEffect(() => {
     if (synced.current) return;
@@ -70,6 +152,30 @@ export default function AdsPerformance({ auth, sales, leads }: { auth: Auth; sal
   }, [status?.connected, call, from, to, syncCount]);
 
   useEffect(() => {
+    if (!status?.connected || tab !== "creatives") return;
+    let alive = true;
+    setLoadingCreatives(true);
+    call(`creatives?from=${from}&to=${to}`)
+      .then((res) => { if (alive) setCreatives(Array.isArray(res.creatives) ? res.creatives : []); })
+      .catch((cause: unknown) => { if (alive) setError(cause instanceof Error ? cause.message : "Gagal memuat performa materi iklan."); })
+      .finally(() => { if (alive) setLoadingCreatives(false); });
+    return () => { alive = false; };
+  }, [status?.connected, tab, from, to, call]);
+
+  useEffect(() => {
+    if (!status?.connected || tab !== "settings") return;
+    let alive = true;
+    setLoadingAssets(true);
+    call("assets")
+      .then((res) => {
+        if (alive) setAssets({ adAccounts: res.adAccounts ?? [], pages: res.pages ?? [] });
+      })
+      .catch(() => undefined)
+      .finally(() => { if (alive) setLoadingAssets(false); });
+    return () => { alive = false; };
+  }, [status?.connected, tab, call]);
+
+  useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       if (event.origin === location.origin && event.data === "meta-connected") void refresh(true);
     };
@@ -78,7 +184,6 @@ export default function AdsPerformance({ auth, sales, leads }: { auth: Auth; sal
   }, [refresh]);
 
   async function connect() {
-    // Opened before the request so the browser does not treat it as an unwanted popup.
     const popup = window.open("", "_blank");
     try {
       const { url } = await call("connect", { method: "POST" });
@@ -90,6 +195,52 @@ export default function AdsPerformance({ auth, sales, leads }: { auth: Auth; sal
     }
   }
 
+  async function toggleCampaign(campaign: LiveCampaign) {
+    const nextStatus = campaign.status === "ACTIVE" ? "PAUSED" : "ACTIVE";
+    const actionLabel = nextStatus === "PAUSED" ? "menjeda (PAUSE)" : "mengaktifkan kembali";
+    if (!window.confirm(`Yakin ingin ${actionLabel} kampanye "${campaign.name}" langsung di Meta Ads?`)) return;
+    setTogglingId(campaign.id);
+    setError("");
+    setNotice("");
+    try {
+      await call("campaign-status", { method: "POST", body: JSON.stringify({ campaignId: campaign.id, status: nextStatus }) });
+      setLiveCampaigns((prev) => prev.map((c) => (c.id === campaign.id ? { ...c, status: nextStatus, effectiveStatus: nextStatus } : c)));
+      setNotice(`Kampanye "${campaign.name}" berhasil diubah menjadi ${nextStatus}.`);
+    } catch (cause) {
+      const msg = cause instanceof Error ? cause.message : "Gagal mengubah status kampanye.";
+      setError(`${msg} (Pastikan Anda sudah klik "Hubungkan ulang" untuk memberi izin ads_management.)`);
+    } finally {
+      setTogglingId("");
+    }
+  }
+
+  function toggleAccountSelection(accountId: string) {
+    const normalized = accountId.startsWith("act_") ? accountId : `act_${accountId}`;
+    setDraftSettings((prev) => {
+      const exists = prev.adAccountIds.includes(normalized);
+      const next = exists ? prev.adAccountIds.filter((id) => id !== normalized) : [...prev.adAccountIds, normalized];
+      return { ...prev, adAccountIds: next };
+    });
+  }
+
+  async function saveSettingsAndSync(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingSettings(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await call("settings", { method: "POST", body: JSON.stringify(draftSettings) });
+      if (res.settings) setDraftSettings(res.settings);
+      setNotice("Pengaturan Meta disimpan. Menyinkronkan data dari akun terpilih…");
+      await refresh(true);
+      setNotice("Pengaturan Meta & sinkronisasi berhasil diperbarui!");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Gagal menyimpan pengaturan Meta.");
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
   const report = useMemo(() => buildReport(days, sales, leads, from, to), [days, sales, leads, from, to]);
   const total = report.sources.reduce<Row>((sum, row) => ({
     ...sum,
@@ -97,6 +248,9 @@ export default function AdsPerformance({ auth, sales, leads }: { auth: Auth; sal
     revenue: sum.revenue + row.revenue, commission: sum.commission + row.commission,
   }), { label: "Total", spend: 0, impressions: 0, clicks: 0, chats: 0, leads: 0, closings: 0, revenue: 0, commission: 0 });
   const unknown = report.sources.find((row) => row.label === "Belum diisi");
+  const metaRow = report.sources.find((row) => row.label === "Meta");
+  const metaCostPerChat = metaRow && metaRow.chats > 0 ? metaRow.spend / metaRow.chats : 0;
+  const maxCostPerChat = status?.settings?.maxCostPerChat ?? 20_000;
 
   const presets: [string, string, string][] = [["7 hari", daysAgo(6), daysAgo(0)], ["30 hari", daysAgo(29), daysAgo(0)], ["Bulan ini", monthStart(), daysAgo(0)]];
 
@@ -104,25 +258,31 @@ export default function AdsPerformance({ auth, sales, leads }: { auth: Auth; sal
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-black text-gray-800">Performa Iklan</h1>
-          <p className="text-sm text-gray-500">Biaya iklan Meta digabung dengan lead dan closing. Laporan Finansial tidak berubah.</p>
+          <h1 className="text-2xl font-black text-gray-800">Performa Iklan &amp; Kontrol Meta</h1>
+          <p className="text-sm text-gray-500">Biaya iklan, kontrol kampanye, performa materi iklan, Meta CAPI, dan pindah akun bisnis dalam satu tempat.</p>
         </div>
         {status?.connected && !status.needsReconnect && <div className="flex gap-2">
-          <button onClick={() => void connect()} className="rounded-lg border bg-white px-3 py-2 text-sm font-semibold text-gray-700">Hubungkan ulang</button>
+          <button onClick={() => void connect()} className="rounded-lg border bg-white px-3 py-2 text-sm font-semibold text-gray-700 hover:bg-gray-50">Hubungkan ulang</button>
           <button onClick={() => void refresh(true)} disabled={busy}
-            className="inline-flex items-center gap-1.5 rounded-lg border bg-white px-3 py-2 text-sm font-semibold text-gray-700 disabled:opacity-60">
+            className="inline-flex items-center gap-1.5 rounded-lg border bg-white px-3 py-2 text-sm font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-60">
             <RefreshCw size={16} className={busy ? "animate-spin" : ""} /> Perbarui
           </button>
         </div>}
       </div>
 
       {error && <Notice>{error}</Notice>}
+      {notice && (
+        <div className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+          <CheckCircle2 size={18} className="mt-0.5 shrink-0 text-emerald-600" />
+          <span>{notice}</span>
+        </div>
+      )}
       {status === null && !error && <p className="flex items-center gap-2 text-sm text-gray-500"><LoaderCircle size={16} className="animate-spin" /> Memuat status Meta…</p>}
 
       {status && (!status.connected || status.needsReconnect) && <div className="rounded-xl border bg-white p-5">
         <p className="font-bold text-gray-800">{status.needsReconnect ? "Sambungan Meta perlu diperbarui" : "Hubungkan akun Meta"}</p>
-        <p className="mt-1 text-sm text-gray-500">Login Facebook sekali, lalu pilih akun iklan dan Halaman Anda. Akses hanya untuk membaca data iklan dan prospek.</p>
-        <button onClick={() => void connect()} className="mt-3 rounded-lg bg-blue-600 px-4 py-2 text-sm font-bold text-white">
+        <p className="mt-1 text-sm text-gray-500">Login Facebook sekali, lalu centang Business Portfolio, Ad Account, dan Halaman Facebook Anda. Setelah terhubung, Anda bisa memilih akun iklan &amp; CAPI langsung di tab Pengaturan.</p>
+        <button onClick={() => void connect()} className="mt-3 rounded-lg bg-blue-600 px-4 py-2 text-sm font-bold text-white hover:bg-blue-700">
           {status.needsReconnect ? "Hubungkan ulang" : "Hubungkan Meta"}
         </button>
       </div>}
@@ -131,22 +291,358 @@ export default function AdsPerformance({ auth, sales, leads }: { auth: Auth; sal
         {status.pageError && <Notice>Prospek belum tersambung: {status.pageError}</Notice>}
         {status.lastError && !status.needsReconnect && <Notice>Sinkronisasi terakhir gagal: {status.lastError}</Notice>}
 
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          {presets.map(([label, start, end]) => <button key={label} onClick={() => { setFrom(start); setTo(end); }}
-            className={`rounded-full px-3 py-1.5 font-semibold ${from === start && to === end ? "bg-blue-600 text-white" : "border bg-white text-gray-600"}`}>{label}</button>)}
-          <input type="date" value={from} max={to} onChange={(event) => setFrom(event.target.value)} className="rounded-lg border bg-white px-2 py-1.5" />
-          <span className="text-gray-400">sampai</span>
-          <input type="date" value={to} min={from} onChange={(event) => setTo(event.target.value)} className="rounded-lg border bg-white px-2 py-1.5" />
-          {status.lastSyncAt && <span className="text-xs text-gray-400">Data Meta: {new Date(status.lastSyncAt).toLocaleString("id-ID")}</span>}
+        {/* Sub-tab Navigation */}
+        <div className="flex flex-wrap gap-1.5 rounded-xl bg-gray-100 p-1.5 w-fit">
+          <button
+            onClick={() => setTab("overview")}
+            className={`rounded-lg px-3.5 py-2 text-xs font-bold transition ${tab === "overview" ? "bg-white text-blue-900 shadow-sm" : "text-gray-600 hover:text-gray-900"}`}
+          >
+            Ringkasan &amp; Kontrol Kampanye
+          </button>
+          <button
+            onClick={() => setTab("creatives")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition ${tab === "creatives" ? "bg-white text-blue-900 shadow-sm" : "text-gray-600 hover:text-gray-900"}`}
+          >
+            <ImageIcon size={14} /> Materi Iklan (Ad / Creative)
+          </button>
+          <button
+            onClick={() => setTab("settings")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-bold transition ${tab === "settings" ? "bg-white text-blue-900 shadow-sm" : "text-gray-600 hover:text-gray-900"}`}
+          >
+            <Settings2 size={14} /> Pengaturan Akun &amp; CAPI
+          </button>
         </div>
 
-        <Table title="Per sumber penjualan" nameHeader="Sumber" rows={report.sources} total={total} />
-        <Table title="Per kampanye Meta" nameHeader="Kampanye" rows={report.campaigns} />
+        {/* Date filter bar for overview & creatives */}
+        {tab !== "settings" && (
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            {presets.map(([label, start, end]) => <button key={label} onClick={() => { setFrom(start); setTo(end); }}
+              className={`rounded-full px-3 py-1.5 font-semibold ${from === start && to === end ? "bg-blue-600 text-white" : "border bg-white text-gray-600"}`}>{label}</button>)}
+            <input type="date" value={from} max={to} onChange={(event) => setFrom(event.target.value)} className="rounded-lg border bg-white px-2 py-1.5" />
+            <span className="text-gray-400">sampai</span>
+            <input type="date" value={to} min={from} onChange={(event) => setTo(event.target.value)} className="rounded-lg border bg-white px-2 py-1.5" />
+            {status.lastSyncAt && <span className="text-xs text-gray-400">Data Meta: {new Date(status.lastSyncAt).toLocaleString("id-ID")}</span>}
+          </div>
+        )}
 
-        <p className="text-xs text-gray-500">
-          Laba = omzet − komisi − biaya iklan. ROAS di baris Total memakai omzet semua sumber, jadi untuk menilai iklan lihat baris Meta.
-          {unknown ? ` ${unknown.closings} closing belum punya sumber, sehingga ROAS bisa terlihat lebih rendah dari aslinya.` : ""}
-        </p>
+        {/* TAB 1: OVERVIEW & CAMPAIGN CONTROLS */}
+        {tab === "overview" && (
+          <div className="space-y-5">
+            {metaCostPerChat > maxCostPerChat && (
+              <div className="flex items-start gap-2 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+                <ShieldAlert size={18} className="mt-0.5 shrink-0 text-rose-600" />
+                <span><b>Alert Boncos:</b> Rata-rata biaya per chat Meta pada periode ini ({rupiah(metaCostPerChat)}) melebihi batas aman ({rupiah(maxCostPerChat)}). Anda bisa menjeda kampanye yang boros di panel Kontrol Kampanye di bawah.</span>
+              </div>
+            )}
+
+            {/* Billing & Account Status Card */}
+            {billing && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="rounded-xl border bg-white p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold uppercase text-gray-400 flex items-center gap-1.5"><Wallet size={14} /> Akun Iklan Utama</span>
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${accountStatusLabel(billing.accountStatus).cls}`}>{accountStatusLabel(billing.accountStatus).text}</span>
+                  </div>
+                  <p className="mt-1.5 font-extrabold text-gray-800 truncate" title={billing.name}>{billing.name}</p>
+                  <p className="text-xs text-gray-500">ID: {billing.accountId}{billing.businessName ? ` · ${billing.businessName}` : ""}</p>
+                </div>
+                <div className="rounded-xl border bg-white p-4">
+                  <span className="text-xs font-bold uppercase text-gray-400">Tagihan Berjalan / Balance</span>
+                  <p className="mt-1.5 text-xl font-black text-blue-900">{rupiah(billing.balance)}</p>
+                  <p className="text-xs text-gray-500">Total kumulatif terpakai: {rupiah(billing.amountSpent)}</p>
+                </div>
+                <div className="rounded-xl border bg-white p-4">
+                  <span className="text-xs font-bold uppercase text-gray-400">Batas Pengeluaran (Spend Cap)</span>
+                  <p className="mt-1.5 text-xl font-black text-gray-800">{billing.spendCap > 0 ? rupiah(Math.max(0, billing.spendCap - billing.amountSpent)) : "Tanpa Batas"}</p>
+                  <p className="text-xs text-gray-500">{billing.spendCap > 0 ? `Sisa dari limit ${rupiah(billing.spendCap)}` : "CAPI: " + (status.settings?.capiEnabled ? `Aktif (${status.capiSentCount ?? 0} Purchase)` : "Nonaktif")}</p>
+                </div>
+              </div>
+            )}
+
+            <Table title="Per sumber penjualan" nameHeader="Sumber" rows={report.sources} total={total} />
+            <Table title="Per kampanye Meta" nameHeader="Kampanye" rows={report.campaigns} />
+
+            {/* Live Campaign Controls (Pause / Resume) */}
+            <section className="overflow-hidden rounded-xl border bg-white">
+              <div className="flex items-center justify-between border-b px-4 py-3">
+                <div>
+                  <h2 className="font-bold text-gray-800">Kontrol Kampanye Live (Pause / Aktifkan)</h2>
+                  <p className="text-xs text-gray-500">Jeda kampanye yang boncos langsung dari dashboard tanpa membuka Meta Ads Manager.</p>
+                </div>
+                <button onClick={() => void loadLiveControls()} className="text-xs font-bold text-blue-600 hover:underline">Muat ulang status</button>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[700px] text-sm text-gray-700">
+                  <thead className="bg-gray-50 text-xs text-gray-500">
+                    <tr>
+                      <th className="px-4 py-2.5 text-left">Nama Kampanye</th>
+                      <th className="px-4 py-2.5 text-left">Objektif</th>
+                      <th className="px-4 py-2.5 text-right">Budget Harian</th>
+                      <th className="px-4 py-2.5 text-center">Status</th>
+                      <th className="px-4 py-2.5 text-center">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y">
+                    {liveCampaigns.length === 0 ? (
+                      <tr><td colSpan={5} className="px-4 py-6 text-center text-gray-400">Belum ada kampanye aktif/terbaca pada akun iklan utama.</td></tr>
+                    ) : (
+                      liveCampaigns.map((c) => {
+                        const isActive = c.status === "ACTIVE";
+                        return (
+                          <tr key={c.id} className="hover:bg-gray-50/60">
+                            <td className="px-4 py-3 font-semibold text-gray-800">{c.name}</td>
+                            <td className="px-4 py-3 text-xs text-gray-500">{c.objective}</td>
+                            <td className="px-4 py-3 text-right font-semibold">{c.dailyBudget > 0 ? rupiah(c.dailyBudget) : c.lifetimeBudget > 0 ? `${rupiah(c.lifetimeBudget)} (Total)` : "ABO / Ad Set"}</td>
+                            <td className="px-4 py-3 text-center">
+                              <span className={`inline-block rounded-full px-2.5 py-0.5 text-[11px] font-bold ${isActive ? "bg-emerald-50 text-emerald-700" : "bg-gray-100 text-gray-600"}`}>
+                                {c.effectiveStatus}
+                              </span>
+                            </td>
+                            <td className="px-4 py-3 text-center">
+                              <button
+                                onClick={() => void toggleCampaign(c)}
+                                disabled={togglingId === c.id}
+                                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-bold text-white transition disabled:opacity-50 ${isActive ? "bg-rose-600 hover:bg-rose-700" : "bg-emerald-600 hover:bg-emerald-700"}`}
+                              >
+                                {isActive ? <><Pause size={12} /> Jeda</> : <><Play size={12} /> Aktifkan</>}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <p className="text-xs text-gray-500">
+              Laba = omzet − komisi − biaya iklan. ROAS di baris Total memakai omzet semua sumber, jadi untuk menilai iklan lihat baris Meta.
+              {unknown ? ` ${unknown.closings} closing belum punya sumber, sehingga ROAS bisa terlihat lebih rendah dari aslinya.` : ""}
+            </p>
+          </div>
+        )}
+
+        {/* TAB 2: AD & AD SET CREATIVES */}
+        {tab === "creatives" && (
+          <section className="overflow-hidden rounded-xl border bg-white">
+            <div className="border-b px-4 py-3 flex items-center justify-between">
+              <div>
+                <h2 className="font-bold text-gray-800">Performa Materi Iklan (Level Ad &amp; Ad Set)</h2>
+                <p className="text-xs text-gray-500">Bandingkan konten video/gambar mana yang menghasilkan biaya per chat paling murah.</p>
+              </div>
+              {loadingCreatives && <span className="flex items-center gap-1.5 text-xs text-gray-500"><LoaderCircle size={14} className="animate-spin" /> Memuat materi…</span>}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[920px] text-sm text-gray-700">
+                <thead className="bg-gray-50 text-xs text-gray-500">
+                  <tr>
+                    <th className="px-4 py-2.5 text-left">Materi Iklan (Ad)</th>
+                    <th className="px-4 py-2.5 text-left">Ad Set / Kampanye</th>
+                    <th className="px-4 py-2.5 text-right">Biaya Iklan</th>
+                    <th className="px-4 py-2.5 text-right">Chat</th>
+                    <th className="px-4 py-2.5 text-right">Biaya / Chat</th>
+                    <th className="px-4 py-2.5 text-right">Klik</th>
+                    <th className="px-4 py-2.5 text-right">CTR</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {!loadingCreatives && creatives.length === 0 ? (
+                    <tr><td colSpan={7} className="px-4 py-8 text-center text-gray-400">Belum ada data performa materi iklan pada rentang tanggal ini.</td></tr>
+                  ) : (
+                    creatives.map((ad) => {
+                      const cpc = perUnit(ad.spend, ad.chats);
+                      const isExpensive = cpc !== null && cpc > maxCostPerChat;
+                      return (
+                        <tr key={ad.adId || ad.adName} className="hover:bg-gray-50/50">
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-3">
+                              {ad.thumbnailUrl ? (
+                                <img src={ad.thumbnailUrl} alt={ad.adName} className="h-11 w-11 rounded-lg border object-cover shrink-0 bg-gray-100" />
+                              ) : (
+                                <div className="h-11 w-11 rounded-lg border bg-gray-100 flex items-center justify-center text-gray-400 shrink-0"><ImageIcon size={16} /></div>
+                              )}
+                              <div className="min-w-0">
+                                <p className="font-bold text-gray-800 truncate max-w-[240px]" title={ad.adName}>{ad.adName}</p>
+                                <p className="text-[11px] text-gray-400">Impresi: {ad.impressions.toLocaleString("id-ID")}</p>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-xs">
+                            <p className="font-semibold text-gray-700 truncate max-w-[220px]" title={ad.adsetName}>{ad.adsetName}</p>
+                            <p className="text-gray-400 truncate max-w-[220px]" title={ad.campaignName}>{ad.campaignName}</p>
+                          </td>
+                          <td className="px-4 py-3 text-right font-semibold">{rupiah(ad.spend)}</td>
+                          <td className="px-4 py-3 text-right font-bold text-blue-700">{ad.chats}</td>
+                          <td className={`px-4 py-3 text-right font-bold ${isExpensive ? "text-rose-600" : "text-emerald-700"}`}>{moneyOr(cpc)}</td>
+                          <td className="px-4 py-3 text-right">{ad.clicks.toLocaleString("id-ID")}</td>
+                          <td className="px-4 py-3 text-right text-xs font-semibold text-gray-600">{ad.ctr.toFixed(2)}%</td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+
+        {/* TAB 3: SETTINGS & CAPI */}
+        {tab === "settings" && (
+          <form onSubmit={saveSettingsAndSync} className="space-y-5 rounded-2xl border bg-white p-6 shadow-sm">
+            <div className="border-b pb-3 flex items-center justify-between">
+              <div>
+                <h2 className="text-lg font-extrabold text-blue-950">Pengaturan Akun Bisnis, CAPI &amp; Alert Boncos</h2>
+                <p className="text-xs text-gray-500">Pilih Ad Account &amp; Page langsung dari sini tanpa perlu mengubah Environment Variable di Vercel.</p>
+              </div>
+              {loadingAssets && <span className="flex items-center gap-1 text-xs text-gray-400"><LoaderCircle size={14} className="animate-spin" /> Memuat daftar akun Meta…</span>}
+            </div>
+
+            {/* Ad Accounts picker */}
+            <div className="space-y-2">
+              <label className="block text-xs font-bold uppercase text-gray-600">Pilih Ad Account Meta (Urutan pertama = Akun Utama)</label>
+              {assets.adAccounts.length > 0 ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {assets.adAccounts.map((acc) => {
+                    const checked = draftSettings.adAccountIds.includes(acc.id);
+                    const st = accountStatusLabel(acc.accountStatus);
+                    return (
+                      <label key={acc.id} className={`flex items-start gap-3 rounded-xl border p-3 cursor-pointer transition ${checked ? "border-blue-600 bg-blue-50/40" : "hover:bg-gray-50"}`}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleAccountSelection(acc.id)}
+                          className="mt-1 h-4 w-4 rounded text-blue-600"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-sm text-gray-800 truncate">{acc.name}</span>
+                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold shrink-0 ${st.cls}`}>{st.text}</span>
+                          </div>
+                          <p className="text-xs text-gray-500">ID: {acc.accountId}{acc.businessName ? ` · Portfolio: ${acc.businessName}` : ""}</p>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              ) : (
+                <input
+                  type="text"
+                  value={draftSettings.adAccountIds.map((id) => id.replace(/^act_/, "")).join(", ")}
+                  onChange={(e) => setDraftSettings({ ...draftSettings, adAccountIds: e.target.value.split(",").map((v) => v.trim()).filter(Boolean).map((v) => (v.startsWith("act_") ? v : `act_${v}`)) })}
+                  placeholder="Contoh: 123456789012345"
+                  className="w-full rounded-lg border px-3 py-2 text-sm"
+                />
+              )}
+              <p className="text-[11px] text-gray-400">Jika akun baru belum muncul, klik <b>Hubungkan ulang</b> di kanan atas lalu centang Business Portfolio baru Anda.</p>
+            </div>
+
+            {/* Page & Pixel / CAPI */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold uppercase text-gray-600">Halaman Facebook (Lead Instant Form)</label>
+                {assets.pages.length > 0 ? (
+                  <select
+                    value={draftSettings.pageId || ""}
+                    onChange={(e) => setDraftSettings({ ...draftSettings, pageId: e.target.value || null })}
+                    className="w-full rounded-lg border bg-white px-3 py-2 text-sm font-medium"
+                  >
+                    <option value="">— Pilih Halaman Facebook —</option>
+                    {assets.pages.map((p) => <option key={p.id} value={p.id}>{p.name} ({p.id})</option>)}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={draftSettings.pageId || ""}
+                    onChange={(e) => setDraftSettings({ ...draftSettings, pageId: e.target.value || null })}
+                    placeholder="Page ID Facebook"
+                    className="w-full rounded-lg border px-3 py-2 text-sm"
+                  />
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold uppercase text-gray-600">Tanggal Mulai Biaya Meta Masuk Pengeluaran</label>
+                <input
+                  type="date"
+                  value={draftSettings.adCostStart}
+                  onChange={(e) => setDraftSettings({ ...draftSettings, adCostStart: e.target.value })}
+                  className="w-full rounded-lg border px-3 py-2 text-sm font-semibold"
+                />
+                <p className="text-[11px] text-gray-400">Biaya Meta sebelum tanggal ini tidak dihitung ke Pengeluaran agar tidak dobel dengan catatan manual lama.</p>
+              </div>
+            </div>
+
+            {/* Meta Conversions API (CAPI) */}
+            <div className="rounded-xl border border-blue-100 bg-blue-50/40 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-bold text-blue-950 text-sm">Meta Conversions API (CAPI) — Otomatis Kirim Event Purchase</h3>
+                  <p className="text-xs text-gray-600">Setiap kali Staff/Admin menyimpan closing dari sumber <b>Meta</b>, server otomatis mengirim event <code>Purchase</code> (beserta nominal Rp) ke Meta untuk melatih algoritma iklan.</p>
+                </div>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={draftSettings.capiEnabled}
+                    onChange={(e) => setDraftSettings({ ...draftSettings, capiEnabled: e.target.checked })}
+                    className="h-4 w-4 rounded text-blue-600"
+                  />
+                  <span className="text-xs font-bold text-blue-900">{draftSettings.capiEnabled ? "Aktif" : "Nonaktif"}</span>
+                </label>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-gray-600 mb-1">Meta Pixel ID (untuk CAPI)</label>
+                  <input
+                    type="text"
+                    value={draftSettings.pixelId || ""}
+                    onChange={(e) => setDraftSettings({ ...draftSettings, pixelId: e.target.value.replace(/[^0-9]/g, "") || null })}
+                    placeholder="Contoh: 1234567890123456"
+                    className="w-full rounded-lg border bg-white px-3 py-2 text-sm font-mono"
+                  />
+                </div>
+                <div className="flex flex-col justify-end text-xs text-gray-600">
+                  <span>Event Purchase terkirim: <b>{status.capiSentCount ?? 0}</b></span>
+                  <span>Terakhir kirim: <b>{status.lastCapiAt ? new Date(status.lastCapiAt).toLocaleString("id-ID") : "Belum pernah"}</b></span>
+                </div>
+              </div>
+            </div>
+
+            {/* Boncos Alert Thresholds */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold uppercase text-gray-600">Batas Alert Biaya per Chat (Rp)</label>
+                <input
+                  type="number"
+                  min={1000}
+                  value={draftSettings.maxCostPerChat}
+                  onChange={(e) => setDraftSettings({ ...draftSettings, maxCostPerChat: Number(e.target.value) || 20000 })}
+                  className="w-full rounded-lg border px-3 py-2 text-sm font-semibold"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold uppercase text-gray-600">Batas Alert Spend Harian Tanpa Closing (Rp)</label>
+                <input
+                  type="number"
+                  min={10000}
+                  value={draftSettings.maxSpendNoClosing}
+                  onChange={(e) => setDraftSettings({ ...draftSettings, maxSpendNoClosing: Number(e.target.value) || 150000 })}
+                  className="w-full rounded-lg border px-3 py-2 text-sm font-semibold"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end pt-2">
+              <button
+                type="submit"
+                disabled={savingSettings}
+                className="rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60"
+              >
+                {savingSettings ? "Menyimpan & Menyinkronkan…" : "Simpan Pengaturan & Sinkronkan"}
+              </button>
+            </div>
+          </form>
+        )}
       </>}
     </div>
   );

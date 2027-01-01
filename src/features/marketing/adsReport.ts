@@ -8,9 +8,9 @@ export const AD_COST_CATEGORY = 'Iklan Meta';
 
 export type AdExpense = { id: string; date: string; amount: number; category: string; notes: string };
 
-export function adExpenseRows(days: AdDay[]): AdExpense[] {
+export function adExpenseRows(days: AdDay[], startDate: string = AD_COST_START): AdExpense[] {
     return days
-        .filter((day) => day.date >= AD_COST_START)
+        .filter((day) => day.date >= startDate)
         .map((day) => ({ id: `meta_${day.date}`, date: day.date, amount: day.campaigns.reduce((total, item) => total + item.spend, 0), category: AD_COST_CATEGORY, notes: 'Otomatis dari Meta' }))
         .filter((row) => row.amount > 0);
 }

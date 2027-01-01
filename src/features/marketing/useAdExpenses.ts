@@ -26,15 +26,21 @@ export function useAdExpenses(auth: Auth, enabled: boolean) {
         try {
           const token = await firebaseUser.getIdToken();
           const headers = { Authorization: `Bearer ${token}` };
+          // Read dynamic cutover date (falls back to AD_COST_START).
+          const settingsRes = await fetch("/api/meta/settings", { headers }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+          const startDate =
+            typeof settingsRes?.settings?.adCostStart === "string" && /^\d{4}-\d{2}-\d{2}$/.test(settingsRes.settings.adCostStart)
+              ? settingsRes.settings.adCostStart
+              : AD_COST_START;
           // A failed refresh still leaves the stored days usable, and the reason shows in Performa Iklan.
           await fetch("/api/meta/sync", { method: "POST", headers }).catch(() => undefined);
           const today = localIsoDate();
-          const to = today > AD_COST_START ? today : AD_COST_START;
-          const response = await fetch(`/api/meta/report?from=${AD_COST_START}&to=${to}`, { headers });
+          const to = today > startDate ? today : startDate;
+          const response = await fetch(`/api/meta/report?from=${startDate}&to=${to}`, { headers });
           const json = await response.json().catch(() => ({}));
           if (!response.ok) throw new Error(json.error || `HTTP ${response.status}`);
           if (alive && currentSeq === requestSeq) {
-            setAdExpenses(adExpenseRows(Array.isArray(json.days) ? json.days : []));
+            setAdExpenses(adExpenseRows(Array.isArray(json.days) ? json.days : [], startDate));
             setAdExpensesError("");
           }
         } catch (cause) {

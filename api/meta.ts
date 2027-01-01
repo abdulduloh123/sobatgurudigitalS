@@ -3,7 +3,26 @@ import type { VercelRequest, VercelResponse } from '@vercel/node'
 import { QUOTA_MESSAGE, isQuotaError, requireUser } from './_lib/clients.js'
 import { notifyLead } from './_lib/notify.js'
 import {
-  MetaError, connect, getConnection, loginUrl, readAds, readCampaignNames, readPixels, readState, saveLeads, syncAds, validSignature, verifyToken,
+  MetaError,
+  connect,
+  getConnection,
+  getMetaSettings,
+  listMetaAssets,
+  loginUrl,
+  readAdCreatives,
+  readAds,
+  readBillingAndCampaigns,
+  readCampaignNames,
+  readPixels,
+  readState,
+  saveLeads,
+  saveMetaSettings,
+  sendCapiPurchase,
+  setCampaignStatus,
+  syncAds,
+  validSignature,
+  verifyToken,
+  type MetaSettings,
 } from './_lib/meta.js'
 
 // Lead notifications are signed over the exact bytes Meta sent, so the runtime must not parse the body first.
@@ -16,6 +35,12 @@ async function readBody(req: IncomingMessage) {
   const chunks: Buffer[] = []
   for await (const chunk of req) chunks.push(Buffer.from(chunk as Uint8Array))
   return Buffer.concat(chunks)
+}
+
+async function readJson<T = Record<string, unknown>>(req: IncomingMessage): Promise<T> {
+  const raw = (await readBody(req)).toString().trim()
+  if (!raw) return {} as T
+  return JSON.parse(raw) as T
 }
 
 function closeWindow(res: ServerResponse, title: string, detail: string) {
@@ -59,6 +84,27 @@ async function webhook(req: IncomingMessage, res: ServerResponse, url: URL) {
   res.end('OK')
 }
 
+async function cronSync(req: IncomingMessage, res: ServerResponse) {
+  const secret = process.env.CRON_SECRET?.trim()
+  const authHeader = req.headers.authorization || ''
+  const isVercelCron = Boolean(req.headers['x-vercel-cron'])
+  if (secret && authHeader !== `Bearer ${secret}` && !isVercelCron) {
+    res.statusCode = 401
+    res.setHeader('Content-Type', 'application/json')
+    return res.end(JSON.stringify({ error: 'Unauthorized cron request.' }))
+  }
+  const connection = await getConnection()
+  if (!connection) {
+    res.statusCode = 200
+    res.setHeader('Content-Type', 'application/json')
+    return res.end(JSON.stringify({ synced: false, reason: 'not-connected' }))
+  }
+  const result = await syncAds(connection, true)
+  res.statusCode = 200
+  res.setHeader('Content-Type', 'application/json')
+  return res.end(JSON.stringify(result))
+}
+
 export default async function handler(request: IncomingMessage, response: ServerResponse) {
   const url = new URL(request.url ?? '/', 'https://internal')
   const action = url.searchParams.get('action') ?? url.pathname.split('/').pop()
@@ -66,6 +112,7 @@ export default async function handler(request: IncomingMessage, response: Server
   try {
     if (action === 'callback') return await callback(response, url)
     if (action === 'lead-webhook') return await webhook(request, response, url)
+    if (action === 'cron-sync' && request.method === 'GET') return await cronSync(request, response)
     if (action === 'notify-lead' && request.method === 'POST') {
       // Public on purpose (a visitor just sent the form); notifyLead only trusts the lead id and checks it server-side.
       let leadId: unknown
@@ -84,10 +131,65 @@ export default async function handler(request: IncomingMessage, response: Server
       response.end(JSON.stringify(value))
       return res
     }
-    const user = await requireUser(request as VercelRequest, res, action === 'campaigns' ? ['cs', 'admin'] : ['admin'])
+    const allowedRoles = action === 'campaigns' || action === 'capi-purchase' ? ['cs', 'admin'] : ['admin']
+    const user = await requireUser(request as VercelRequest, res, allowedRoles)
     if (!user) return
 
     if (action === 'campaigns' && request.method === 'GET') return res.json({ names: await readCampaignNames() })
+
+    if (action === 'capi-purchase' && request.method === 'POST') {
+      const body = await readJson<{ saleId?: string; amount?: number; product?: string; customer?: string; phone?: string; source?: string }>(request)
+      const result = await sendCapiPurchase({
+        saleId: body.saleId,
+        amount: Number(body.amount) || 0,
+        product: body.product,
+        customer: body.customer,
+        phone: body.phone,
+        source: body.source,
+      })
+      return res.json(result)
+    }
+
+    if (action === 'settings' && request.method === 'GET') {
+      return res.json({ settings: await getMetaSettings() })
+    }
+
+    if (action === 'settings' && request.method === 'POST') {
+      const body = await readJson<Partial<MetaSettings>>(request)
+      const connection = await getConnection()
+      const settings = await saveMetaSettings(body, connection)
+      return res.json({ settings })
+    }
+
+    if (action === 'assets' && request.method === 'GET') {
+      const connection = await getConnection()
+      if (!connection) return res.json({ adAccounts: [], pages: [] })
+      return res.json(await listMetaAssets(connection))
+    }
+
+    if (action === 'campaigns-live' && request.method === 'GET') {
+      const connection = await getConnection()
+      if (!connection) return res.json({ billing: null, campaigns: [] })
+      return res.json(await readBillingAndCampaigns(connection))
+    }
+
+    if (action === 'campaign-status' && request.method === 'POST') {
+      const connection = await getConnection()
+      if (!connection) return res.status(400).json({ error: 'Meta belum dihubungkan.' })
+      const body = await readJson<{ campaignId?: string; status?: string }>(request)
+      const status = body.status === 'ACTIVE' ? 'ACTIVE' : body.status === 'PAUSED' ? 'PAUSED' : null
+      if (!body.campaignId || !status) return res.status(400).json({ error: 'ID kampanye atau status tidak valid.' })
+      return res.json(await setCampaignStatus(connection, body.campaignId, status))
+    }
+
+    if (action === 'creatives' && request.method === 'GET') {
+      const connection = await getConnection()
+      if (!connection) return res.json({ creatives: [] })
+      const from = url.searchParams.get('from') ?? ''
+      const to = url.searchParams.get('to') ?? ''
+      if (!DATE.test(from) || !DATE.test(to) || from > to) return res.status(400).json({ error: 'Rentang tanggal tidak valid.' })
+      return res.json({ creatives: await readAdCreatives(connection, from, to) })
+    }
 
     if (action === 'pixels' && request.method === 'GET') {
       const connection = await getConnection()
@@ -97,7 +199,7 @@ export default async function handler(request: IncomingMessage, response: Server
     if (action === 'connect' && request.method === 'POST') return res.json({ url: loginUrl(user.id) })
 
     if (action === 'status' && request.method === 'GET') {
-      const connection = await getConnection()
+      const [connection, settings] = await Promise.all([getConnection(), getMetaSettings()])
       return res.json(connection ? {
         connected: true,
         pageName: connection.pageName,
@@ -106,7 +208,11 @@ export default async function handler(request: IncomingMessage, response: Server
         lastSyncAt: connection.lastSyncAt,
         lastError: connection.lastError,
         needsReconnect: connection.needsReconnect,
-      } : { connected: false })
+        lastCapiAt: connection.lastCapiAt ?? null,
+        lastCapiError: connection.lastCapiError ?? null,
+        capiSentCount: connection.capiSentCount ?? 0,
+        settings,
+      } : { connected: false, settings })
     }
 
     if (action === 'sync' && request.method === 'POST') {

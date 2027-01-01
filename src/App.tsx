@@ -278,12 +278,32 @@ useEffect(() => {
             return showAlert("Tanggal transaksi tidak valid!", "Validasi", "warning");
         }
         try {
-            await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'salesData'), {
+            const savedRef = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'salesData'), {
                 ...newSale,
                 amount: Math.round(amount),
                 paymentStatus: 'unpaid'
             });
             showAlert("Closingan berhasil disimpan!", "Sukses", "success");
+
+            // Fire Meta Conversions API (CAPI) Purchase event in background when source is Meta.
+            const sourceLower = String(newSale?.source || '').toLowerCase();
+            if (sourceLower === 'meta' || sourceLower === 'facebook' || sourceLower === 'instagram') {
+                void auth.currentUser?.getIdToken().then((token) => {
+                    if (!token) return;
+                    return fetch('/api/meta/capi-purchase', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+                        body: JSON.stringify({
+                            saleId: savedRef.id,
+                            amount: Math.round(amount),
+                            product: newSale?.product,
+                            customer: newSale?.customer,
+                            phone: newSale?.phone,
+                            source: newSale?.source,
+                        }),
+                    });
+                }).catch(() => undefined);
+            }
         }
         catch { showAlert("Gagal menyimpan data!", "Error", "error"); }
     };
