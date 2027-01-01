@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto'
 import { FieldValue } from 'firebase-admin/firestore'
-import webpush from 'web-push'
 import { firestore } from './clients.js'
 
 const clean = (value: unknown, max = 140) => String(value ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, max)
@@ -26,12 +25,19 @@ const getVapidPublic = () => process.env.VAPID_PUBLIC_KEY?.trim() || ''
 const getVapidPrivate = () => process.env.VAPID_PRIVATE_KEY?.trim() || ''
 const getVapidSubject = () => process.env.VAPID_SUBJECT?.trim() || 'mailto:admin@sobatgurudigital.com'
 
-function configureWebPush(): boolean {
+type WebPushLib = typeof import('web-push')
+async function configureWebPush(): Promise<WebPushLib | null> {
   const pub = getVapidPublic()
   const priv = getVapidPrivate()
-  if (!pub || !priv) return false
-  webpush.setVapidDetails(getVapidSubject(), pub, priv)
-  return true
+  if (!pub || !priv) return null
+  try {
+    const mod = await import('web-push') as unknown as { default?: WebPushLib } & WebPushLib
+    const lib = (mod.default ?? mod) as WebPushLib
+    lib.setVapidDetails(getVapidSubject(), pub, priv)
+    return lib
+  } catch {
+    return null
+  }
 }
 
 export async function getNotificationSettings(): Promise<{
@@ -126,7 +132,8 @@ async function sendResendEmail(toList: string[], from: string, subject: string, 
 }
 
 async function sendWebPushToAll(payload: { title: string; body: string; url?: string; tag?: string }) {
-  if (!configureWebPush()) return { sent: 0, total: 0, reason: 'VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY belum diisi di Vercel.' }
+  const webpush = await configureWebPush()
+  if (!webpush) return { sent: 0, total: 0, reason: 'VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY belum diisi / valid di Vercel.' }
   const snap = await subscriptionsCol().limit(50).get()
   if (snap.empty) return { sent: 0, total: 0, reason: 'Belum ada perangkat yang mengaktifkan push notification.' }
 
