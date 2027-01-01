@@ -1,0 +1,23 @@
+{
+  "name": "Sobat Guru Digital Dashboard",
+  "short_name": "Sobat Guru",
+  "description": "Dashboard Penjualan, Keuangan & Marketing Sobat Guru Digital",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f2942",
+  "theme_color": "#1e3a8a",
+  "icons": [
+    {
+      "src": "/vite.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/vite.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

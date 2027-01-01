@@ -1113,7 +1113,10 @@ function formatLongIndonesianDate(isoDate?: string): string {
  * Opens a Corporate-grade Indonesian SPJ Official Receipt (Kuitansi Pembayaran Resmi)
  * with Terbilang, itemized details, digital LUNAS stamp, Print/Save PDF, and WA text copy.
  */
-export function printSpjReceiptPdf(sale: FinancialSale): boolean {
+export function printSpjReceiptPdf(
+    sale: FinancialSale,
+    signer?: { name?: string; role?: string },
+): boolean {
     const win = window.open('', '_blank', 'width=900,height=740');
     if (!win) return false;
 
@@ -1127,6 +1130,8 @@ export function printSpjReceiptPdf(sale: FinancialSale): boolean {
     const productName = sale.product || 'Paket Perangkat Ajar & Modul Pembelajaran Digital';
     const notesText = sale.notes?.trim() ? sale.notes.trim() : 'Pembayaran Lunas (Transfer Bank / Non-Tunai)';
     const printedAt = new Date().toLocaleString('id-ID', { dateStyle: 'medium', timeStyle: 'short' });
+    const signerName = (signer?.name || sale.staffName || 'Admin Keuangan').trim();
+    const signerRole = (signer?.role || (sale.staffName && !sale.noCommission ? 'Staff Layanan & Sales' : 'Admin Keuangan')).trim();
 
     const waPlainText = [
         `*KUITANSI PEMBAYARAN RESMI (SPJ)*`,
@@ -1140,6 +1145,7 @@ export function printSpjReceiptPdf(sale: FinancialSale): boolean {
         `Nominal      : Rp ${amount.toLocaleString('id-ID')},-`,
         `Terbilang    : _${terbilang}_`,
         `Status       : *LUNAS & SAH*`,
+        `Penerima     : ${signerName} (${signerRole})`,
         `━━━━━━━━━━━━━━━━━━━━━━`,
         `Terima kasih atas kepercayaan Bapak/Ibu bersama ${BRAND_NAME}.`,
     ].join('\n');
@@ -1191,7 +1197,7 @@ export function printSpjReceiptPdf(sale: FinancialSale): boolean {
     .stamp { display: inline-block; border: 2.5px solid #15803d; color: #15803d; padding: 5px 14px; border-radius: 6px; font-weight: 900; font-size: 13px; letter-spacing: 1.5px; transform: rotate(-6deg); background: rgba(220, 252, 231, 0.55); box-shadow: inset 0 0 0 1px #15803d; }
     .stamp small { display: block; font-size: 8px; letter-spacing: 0.6px; font-weight: 700; margin-top: 1px; }
     .sign-line { border-bottom: 1px solid #334155; width: 200px; margin: 0 auto 5px; }
-    .sign-name { font-weight: 800; font-size: 11.5px; color: #0f2942; }
+    .sign-name { font-weight: 800; font-size: 12px; color: #0f2942; }
     .sign-role { font-size: 10px; color: #64748b; }
     .footer { background: #f8fafc; border-top: 1px solid #e2e8f0; padding: 10px 26px; display: flex; justify-content: space-between; font-size: 9.5px; color: #64748b; }
     @media print {
@@ -1294,8 +1300,8 @@ export function printSpjReceiptPdf(sale: FinancialSale): boolean {
                         </div>
                     </div>
                     <div class="sign-line"></div>
-                    <div class="sign-name">Admin Keuangan</div>
-                    <div class="sign-role">${BRAND_NAME}</div>
+                    <div class="sign-name">${escapeHtml(signerName)}</div>
+                    <div class="sign-role">${escapeHtml(signerRole)} · ${BRAND_NAME}</div>
                 </div>
             </div>
         </main>

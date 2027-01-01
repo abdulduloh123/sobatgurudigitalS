@@ -1,7 +1,17 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { VercelRequest, VercelResponse } from '@vercel/node'
 import { QUOTA_MESSAGE, isQuotaError, requireUser } from './_lib/clients.js'
-import { notifyLead } from './_lib/notify.js'
+import {
+  getNotificationSettings,
+  notifyLead,
+  notifySale,
+  removePushSubscription,
+  saveNotificationSettings,
+  savePushSubscription,
+  sendTestNotification,
+  type NotificationSettings,
+  type PushSubscriptionInput,
+} from './_lib/notify.js'
 import {
   MetaError,
   connect,
@@ -131,9 +141,51 @@ export default async function handler(request: IncomingMessage, response: Server
       response.end(JSON.stringify(value))
       return res
     }
-    const allowedRoles = action === 'campaigns' || action === 'capi-purchase' ? ['cs', 'admin'] : ['admin']
+    const allowedRoles = action === 'campaigns' || action === 'capi-purchase' || action === 'notify-sale' ? ['cs', 'admin'] : ['admin']
     const user = await requireUser(request as VercelRequest, res, allowedRoles)
     if (!user) return
+
+    if (action === 'notify-sale' && request.method === 'POST') {
+      const body = await readJson<{
+        saleId?: string; date?: string; staffName?: string; customer?: string; product?: string; amount?: number; source?: string; notes?: string
+      }>(request)
+      const result = await notifySale({
+        saleId: body.saleId,
+        date: body.date,
+        staffName: body.staffName || user.name,
+        customer: body.customer,
+        product: body.product,
+        amount: Number(body.amount) || 0,
+        source: body.source,
+        notes: body.notes,
+      })
+      return res.json(result)
+    }
+
+    if (action === 'notify-settings' && request.method === 'GET') {
+      return res.json(await getNotificationSettings())
+    }
+
+    if (action === 'notify-settings' && request.method === 'POST') {
+      const body = await readJson<Partial<NotificationSettings>>(request)
+      const settings = await saveNotificationSettings(body)
+      return res.json({ settings })
+    }
+
+    if (action === 'push-subscribe' && request.method === 'POST') {
+      const body = await readJson<{ subscription?: PushSubscriptionInput; label?: string }>(request)
+      if (!body.subscription) return res.status(400).json({ error: 'Data subscription push tidak ditemukan.' })
+      return res.json(await savePushSubscription(user.id, body.subscription, body.label))
+    }
+
+    if (action === 'push-unsubscribe' && request.method === 'POST') {
+      const body = await readJson<{ endpoint?: string; id?: string }>(request)
+      return res.json(await removePushSubscription(body.endpoint || body.id || ''))
+    }
+
+    if (action === 'push-test' && request.method === 'POST') {
+      return res.json(await sendTestNotification())
+    }
 
     if (action === 'campaigns' && request.method === 'GET') return res.json({ names: await readCampaignNames() })
 
