@@ -271,6 +271,14 @@ useEffect(() => {
         return result.user;
     };
 
+    const normalizeWaPhone = (raw) => {
+        const digits = String(raw || '').replace(/[^0-9]/g, '');
+        if (!digits) return '';
+        if (digits.startsWith('0')) return '62' + digits.slice(1);
+        if (digits.startsWith('8')) return '62' + digits;
+        return digits;
+    };
+
     const addSale = async (newSale) => {
         if (!db) return showAlert("Sistem offline!", "Error", "error");
         const amount = safeNum(newSale?.amount);
@@ -278,20 +286,28 @@ useEffect(() => {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(String(newSale?.date || ''))) {
             return showAlert("Tanggal transaksi tidak valid!", "Validasi", "warning");
         }
+        const linkedLead = newSale?.leadId ? leadsData.find(l => l.id === newSale.leadId) : null;
+        const cleanPhone = normalizeWaPhone(newSale?.phone || linkedLead?.phone || '');
+        if (cleanPhone.length < 10) {
+            return showAlert("Nomor WA pembeli wajib diisi (minimal 10 digit, format 08... atau +62...).", "Validasi", "warning");
+        }
         try {
             const savedRef = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'salesData'), {
                 ...newSale,
+                phone: cleanPhone,
                 amount: Math.round(amount),
                 paymentStatus: 'unpaid'
             });
             showAlert("Closingan berhasil disimpan!", "Sukses", "success");
 
-            // Fire Meta CAPI Purchase (for Meta sales) and Owner Sale Notifications (Resend Email + Web Push) in background.
+            // Fire Meta CAPI Purchase (for Meta sales & Meta CRM leads) and Owner Sale Notifications (Resend Email + Web Push) in background.
             void auth.currentUser?.getIdToken().then((token) => {
                 if (!token) return;
                 const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
-                const sourceLower = String(newSale?.source || '').toLowerCase();
-                if (sourceLower === 'meta' || sourceLower === 'facebook' || sourceLower === 'instagram') {
+                const effectiveSource = String(newSale?.source || linkedLead?.source || '').toLowerCase();
+                const isMetaSource = effectiveSource === 'meta' || effectiveSource === 'facebook' || effectiveSource === 'instagram' || effectiveSource.includes('meta') || effectiveSource.includes('fb') || effectiveSource.includes('ig');
+                const isMetaLead = Boolean(linkedLead && (isMetaSource || linkedLead.campaign || linkedLead.leadgenId || !linkedLead.source));
+                if (isMetaSource || isMetaLead) {
                     void fetch('/api/meta/capi-purchase', {
                         method: 'POST',
                         headers,
@@ -300,8 +316,8 @@ useEffect(() => {
                             amount: Math.round(amount),
                             product: newSale?.product,
                             customer: newSale?.customer,
-                            phone: newSale?.phone,
-                            source: newSale?.source,
+                            phone: cleanPhone,
+                            source: newSale?.source || linkedLead?.source || 'Meta',
                         }),
                     }).catch(() => undefined);
                 }
@@ -315,7 +331,7 @@ useEffect(() => {
                         customer: newSale?.customer,
                         product: newSale?.product,
                         amount: Math.round(amount),
-                        source: newSale?.source,
+                        source: newSale?.source || linkedLead?.source,
                         notes: newSale?.notes,
                     }),
                 }).catch(() => undefined);
@@ -3546,6 +3562,7 @@ function StaffInputForm({ salesData = [], addSale, userName, setTab, catalogData
     const [form, setForm] = useState(() => ({
         date: localIsoDate(),
         customer: '',
+        phone: '',
         amount: '',
         notes: ''
     }));
@@ -3596,8 +3613,22 @@ function StaffInputForm({ salesData = [], addSale, userName, setTab, catalogData
         setItems(items.map(item => item.id === id ? { ...item, [field]: value } : item));
     };
 
+    const normalizePhoneDigits = (raw) => {
+        const digits = String(raw || '').replace(/[^0-9]/g, '');
+        if (!digits) return '';
+        if (digits.startsWith('0')) return '62' + digits.slice(1);
+        if (digits.startsWith('8')) return '62' + digits;
+        return digits;
+    };
+
     const handleSubmit = async (e) => {
         e.preventDefault();
+
+        const normalizedPhone = normalizePhoneDigits(form.phone);
+        if (normalizedPhone.length < 10) {
+            alert('Nomor WA pembeli wajib diisi minimal 10 digit (bebas format 08... atau +62...).');
+            return;
+        }
 
         // Memetakan struktur multi-item menjadi satu string rangkuman yang rapi di database
         const arrayDeskripsi = items.map(item => {
@@ -3612,6 +3643,7 @@ function StaffInputForm({ salesData = [], addSale, userName, setTab, catalogData
         const payloadClosingan = {
             date: form.date,
             customer: form.customer,
+            phone: normalizedPhone,
             product: hasilGabunganProduk,
             amount: Number(form.amount),
             notes: form.notes
@@ -3626,7 +3658,7 @@ function StaffInputForm({ salesData = [], addSale, userName, setTab, catalogData
             await writeActivityLog('INPUT_CLOSING', `${isAdmin ? 'Admin' : 'Staff'} ${userName} mencatat transaksi random/multi-item WA: ${hasilGabunganProduk} senilai Rp ${form.amount}`);
         }
 
-        setForm({ date: new Date().toISOString().split('T')[0], customer: '', amount: '', notes: '' });
+        setForm({ date: localIsoDate(), customer: '', phone: '', amount: '', notes: '' });
         setItems([{ id: Date.now(), jenjang: 'SD - Kelas 1', mapel: 'Matematika', customText: '' }]);
         setSaleSource('');
         setSaleCampaign('');
@@ -3648,7 +3680,30 @@ function StaffInputForm({ salesData = [], addSale, userName, setTab, catalogData
                     </div>
                     <div>
                         <label className="block text-xs font-bold text-gray-600 mb-1">Nama Kustomer / Instansi Sekolah</label>
-                        <input required type="text" list="pelanggan-lama" placeholder="Masukkan nama guru / asal sekolah" value={form.customer} onChange={e => setForm({ ...form, customer: e.target.value })} className="w-full border px-3 py-2 rounded-xl bg-white text-sm text-gray-855" />
+                        <input
+                            required
+                            type="text"
+                            list="pelanggan-lama"
+                            placeholder="Masukkan nama guru / asal sekolah"
+                            value={form.customer}
+                            onChange={e => {
+                                const val = e.target.value;
+                                const match = pastCustomers.get(val.trim().toLowerCase());
+                                setForm(prev => ({ ...prev, customer: val, phone: prev.phone || match?.phone || '' }));
+                            }}
+                            className="w-full border px-3 py-2 rounded-xl bg-white text-sm text-gray-855"
+                        />
+                    </div>
+                    <div className="sm:col-span-2">
+                        <label className="block text-xs font-bold text-gray-600 mb-1">No. WhatsApp Pembeli <span className="text-rose-500">*</span> <span className="font-normal text-gray-400">(bebas format 08... atau +62..., otomatis di-hash untuk Meta CAPI)</span></label>
+                        <input
+                            required
+                            type="tel"
+                            placeholder="Contoh: 081234567890 atau +62 812-3456-7890"
+                            value={form.phone}
+                            onChange={e => setForm({ ...form, phone: e.target.value })}
+                            className="w-full border px-3 py-2 rounded-xl bg-white text-sm text-gray-855 font-mono"
+                        />
                     </div>
                 </div>
 
@@ -3685,7 +3740,21 @@ function StaffInputForm({ salesData = [], addSale, userName, setTab, catalogData
                 </div>}
                 <div>
                     <label className="block text-xs font-bold text-gray-600 mb-1">Berasal dari Lead (opsional — dikirim ke Meta sebagai Purchase)</label>
-                    <select value={leadId} onChange={e => { const l = leadsData.find(x => x.id === e.target.value); setLeadId(e.target.value); if (l && !form.customer) setForm(p => ({ ...p, customer: l.name })); }} className="w-full border px-3 py-2 rounded-xl bg-white text-sm text-gray-855">
+                    <select
+                        value={leadId}
+                        onChange={e => {
+                            const l = leadsData.find(x => x.id === e.target.value);
+                            setLeadId(e.target.value);
+                            if (l) {
+                                setForm(p => ({
+                                    ...p,
+                                    customer: p.customer || l.name || '',
+                                    phone: l.phone || p.phone || '',
+                                }));
+                            }
+                        }}
+                        className="w-full border px-3 py-2 rounded-xl bg-white text-sm text-gray-855"
+                    >
                         <option value="">— Bukan dari lead / tidak diketahui —</option>
                         {leadsData.filter(l => l.status !== 'konversi' && (!l.ref || l.ref === username)).map(l => <option key={l.id} value={l.id}>{l.name} · {l.phone}{l.campaign ? ` · ${l.campaign}` : ''}</option>)}
                     </select>

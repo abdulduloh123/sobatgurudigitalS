@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Auth } from "firebase/auth";
-import { CheckCircle2, Image as ImageIcon, LoaderCircle, Pause, Play, RefreshCw, Settings2, ShieldAlert, TriangleAlert, Wallet } from "lucide-react";
+import { CheckCircle2, Download, Image as ImageIcon, LoaderCircle, Pause, Play, RefreshCw, Settings2, ShieldAlert, TriangleAlert, Wallet } from "lucide-react";
 import { buildReport, profit, roas, type AdDay, type Lead, type Row, type Sale } from "./adsReport";
 
 type MetaSettings = {
@@ -57,6 +57,61 @@ function accountStatusLabel(code: number) {
   return { text: `Status #${code}`, cls: "bg-gray-100 text-gray-600" };
 }
 
+function normalizeAudiencePhone(raw?: string | null) {
+  const digits = String(raw || "").replace(/[^0-9]/g, "");
+  if (digits.length < 9) return "";
+  if (digits.startsWith("0")) return `62${digits.slice(1)}`;
+  if (digits.startsWith("8")) return `62${digits}`;
+  return digits;
+}
+
+function buildMetaAudienceRows(sales: Sale[], leads: Lead[], mode: "buyers" | "all") {
+  const leadById = new Map(leads.map((l) => [l.id, l]));
+  const byPhone = new Map<string, { phone: string; fn: string; ln: string; value: number }>();
+
+  const upsert = (rawPhone: string | undefined | null, rawName: string | undefined | null, amount: number) => {
+    const phone = normalizeAudiencePhone(rawPhone);
+    if (!phone) return;
+    const cleanName = String(rawName || "").trim();
+    const parts = cleanName ? cleanName.split(/\s+/) : [];
+    const fn = parts[0] || "";
+    const ln = parts.length > 1 ? parts[parts.length - 1] : "";
+    const existing = byPhone.get(phone);
+    if (existing) {
+      existing.value += Math.max(0, Math.round(amount || 0));
+      if (!existing.fn && fn) existing.fn = fn;
+      if (!existing.ln && ln) existing.ln = ln;
+    } else {
+      byPhone.set(phone, { phone, fn, ln, value: Math.max(0, Math.round(amount || 0)) });
+    }
+  };
+
+  for (const s of sales) {
+    const linked = s.leadId ? leadById.get(s.leadId) : undefined;
+    upsert(s.phone || linked?.phone, s.customer || linked?.name, Number(s.amount) || 0);
+  }
+  for (const l of leads) {
+    if (mode === "buyers" && l.status !== "konversi") continue;
+    upsert(l.phone, l.name, l.status === "konversi" ? Number(l.saleAmount) || 0 : 0);
+  }
+  return [...byPhone.values()];
+}
+
+function downloadMetaAudienceCsv(rows: { phone: string; fn: string; ln: string; value: number }[], filename: string) {
+  const esc = (v: string | number) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const lines = [
+    "phone,fn,ln,country,value",
+    ...rows.map((r) => [r.phone, r.fn, r.ln, "ID", r.value].map(esc).join(",")),
+  ];
+  const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 export default function AdsPerformance({ auth, sales, leads }: { auth: Auth; sales: Sale[]; leads: Lead[] }) {
   const [tab, setTab] = useState<"overview" | "creatives" | "settings">("overview");
   const [status, setStatus] = useState<Status | null>(null);
@@ -91,6 +146,9 @@ export default function AdsPerformance({ auth, sales, leads }: { auth: Auth; sal
     maxCostPerChat: 20_000,
     maxSpendNoClosing: 150_000,
   });
+
+  const buyerAudienceRows = useMemo(() => buildMetaAudienceRows(sales, leads, "buyers"), [sales, leads]);
+  const allAudienceRows = useMemo(() => buildMetaAudienceRows(sales, leads, "all"), [sales, leads]);
 
   const call = useCallback(async (path: string, init: RequestInit = {}) => {
     const token = await auth.currentUser?.getIdToken();
@@ -605,6 +663,34 @@ export default function AdsPerformance({ auth, sales, leads }: { auth: Auth; sal
                   <span>Event Purchase terkirim: <b>{status.capiSentCount ?? 0}</b></span>
                   <span>Terakhir kirim: <b>{status.lastCapiAt ? new Date(status.lastCapiAt).toLocaleString("id-ID") : "Belum pernah"}</b></span>
                 </div>
+              </div>
+            </div>
+
+            {/* Meta Custom Audience CSV Export (untuk data pembeli & leads lama > 7 hari) */}
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3">
+              <div>
+                <h3 className="font-bold text-emerald-950 text-sm">Ekspor Data WA Lama ke Meta Custom Audience (Lookalike)</h3>
+                <p className="text-xs text-gray-600 mt-0.5">
+                  CAPI hanya menerima transaksi <b>maksimal 7 hari terakhir</b>. Untuk melatih algoritma Meta dari nomor WA pembeli/leads lama (berbulan-bulan lalu), ekspor CSV di bawah lalu unggah di <b>Meta Ads Manager → Audiences → Custom Audience → Customer List</b>.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={buyerAudienceRows.length === 0}
+                  onClick={() => downloadMetaAudienceCsv(buyerAudienceRows, `meta-audience-pembeli-${dayString(new Date())}.csv`)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <Download size={14} /> Ekspor Pembeli Closing ({buyerAudienceRows.length} nomor WA)
+                </button>
+                <button
+                  type="button"
+                  disabled={allAudienceRows.length === 0}
+                  onClick={() => downloadMetaAudienceCsv(allAudienceRows, `meta-audience-semua-leads-${dayString(new Date())}.csv`)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3.5 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
+                >
+                  <Download size={14} /> Ekspor Semua Leads &amp; Pembeli ({allAudienceRows.length} nomor WA)
+                </button>
               </div>
             </div>
 

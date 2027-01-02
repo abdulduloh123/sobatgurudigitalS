@@ -1,5 +1,5 @@
-export type Sale = { id: string; date: string; amount: number; noCommission?: boolean; staffName?: string; leadId?: string | null; source?: string | null; campaign?: string | null };
-export type Lead = { id: string; date?: string; source?: string | null; campaign?: string | null };
+export type Sale = { id: string; date: string; amount: number; customer?: string; phone?: string; noCommission?: boolean; staffName?: string; leadId?: string | null; source?: string | null; campaign?: string | null };
+export type Lead = { id: string; date?: string; name?: string; phone?: string; status?: string; saleAmount?: number; source?: string | null; campaign?: string | null };
 export type AdDay = { date: string; campaigns: { id: string; name: string; spend: number; impressions: number; clicks: number; chats?: number }[] };
 
 // Meta spend counts as an expense from this day on; earlier ad costs stay as the manual Marketing records.
